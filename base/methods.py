@@ -8,6 +8,7 @@ import logging
 import os
 import random
 import re
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -18,7 +19,7 @@ from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.models import Group
 from django.contrib.staticfiles import finders
-from django.core.exceptions import ObjectDoesNotExist
+from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
 from django.core.paginator import Paginator
 from django.db import models
 from django.db.models import ForeignKey, ManyToManyField, OneToOneField, Q
@@ -27,6 +28,7 @@ from django.forms.models import ModelChoiceField
 from django.http import HttpResponse
 from django.template.base import Lexer, TokenType
 from django.template.loader import render_to_string
+from django.utils.encoding import force_str
 from django.utils.translation import gettext as _
 from xhtml2pdf import pisa
 
@@ -35,11 +37,15 @@ from horilla.models import has_xss
 logger = logging.getLogger(__name__)
 
 from base.models import (
+    DAY,
     Company,
     CompanyLeaves,
     DefaultExportPermission,
     DynamicPagination,
+    EmployeeShift,
+    EmployeeShiftSchedule,
     Holidays,
+    Roster,
 )
 from employee.models import Employee, EmployeeWorkInformation
 from horilla.export_safety import safe_cell
@@ -640,6 +646,31 @@ def get_subordinate_employee_ids(
         return direct_sub_ids
 
 
+def employees_in_scope(request, employee_ids, perm, include_self=False):
+    """
+    Whether the caller may act on every employee in ``employee_ids``.
+
+    True when the caller holds ``perm``, or every id is one of the caller's
+    subordinates (or the caller, with ``include_self``). It is the same rule
+    ``choosesubordinates`` applies to an employee dropdown, enforced on the
+    server for the ids that were actually submitted.
+    """
+    if request.user.has_perm(perm):
+        return True
+    employee = getattr(request.user, "employee_get", None)
+    if employee is None:
+        return False
+    allowed = {
+        str(pk)
+        for pk in get_subordinate_employee_ids(
+            request, nested=settings.NESTED_SUBORDINATE_VISIBILITY
+        )
+    }
+    if include_self:
+        allowed.add(str(employee.id))
+    return all(str(pk) in allowed for pk in employee_ids)
+
+
 def choosesubordinatesemployeemodel(request, form, perm):
     user = request.user
     if user.has_perm(perm):
@@ -747,7 +778,7 @@ def generate_colors(num_colors):
     return colors
 
 
-def get_key_instances(model, data_dict):
+def get_key_instances(model, data_dict, filter_class=None):
     # Get all the models in the Django project
     all_models = apps.get_models()
 
@@ -820,6 +851,59 @@ def get_key_instances(model, data_dict):
         except (ObjectDoesNotExist, ValueError):
             pass
 
+    # A FilterSet field can alias a foreign key under a query param name
+    # that doesn't match the model's field name (e.g. AssetFilter's
+    # "category" -> field_name="asset_category_id", kept short for
+    # dashboard-style deep links). Such a param is invisible to the
+    # field-name match above, so its filter tag would otherwise be left
+    # showing the raw id instead of the related instance's name.
+    if filter_class is not None:
+        for filter_name, filter_instance in filter_class.base_filters.items():
+            field_name = getattr(filter_instance, "field_name", None)
+            if not field_name or field_name == filter_name:
+                continue
+            if filter_name not in data_dict or field_name in data_dict:
+                continue
+            try:
+                field = model._meta.get_field(field_name)
+            except Exception:
+                continue
+            if not isinstance(field, (ForeignKey, OneToOneField)):
+                continue
+            try:
+                field_values = [int(value) for value in data_dict[filter_name]]
+                related_model = field.remote_field.model
+                related_instances = related_model.objects.filter(id__in=field_values)
+                data_dict[filter_name] = [
+                    str(instance) for instance in related_instances
+                ]
+            except (ObjectDoesNotExist, ValueError):
+                pass
+
+    # A param can also reach a foreign key through relations
+    # (e.g. "employee_work_info__job_position_id"), which the direct
+    # field-name match above never sees, leaving the raw id in its filter tag.
+    for key in list(data_dict):
+        if "__" not in key:
+            continue
+        try:
+            field = model
+            for part in key.split("__"):
+                field = (
+                    field._meta
+                    if hasattr(field, "_meta")
+                    else field.related_model._meta
+                ).get_field(part)
+            if not isinstance(field, (ForeignKey, OneToOneField)):
+                continue
+            ids = [int(value) for value in data_dict[key]]
+            data_dict[key] = [
+                str(instance)
+                for instance in field.remote_field.model.objects.filter(id__in=ids)
+            ]
+        except Exception:
+            continue
+
     # Create a list of field names that are ManyToManyField
     many_to_many_field_names = [
         field.name for field in model_fields if isinstance(field, ManyToManyField)
@@ -889,6 +973,7 @@ def get_key_instances(model, data_dict):
             "assign_sortby",
             "request_sortby",
             "asset_under",
+            "breadcrumb_nav",
         ]
         or "dynamic_page" in key
     ]
@@ -950,19 +1035,22 @@ def closest_numbers(numbers: list, input_number: int) -> tuple:
     return (previous_number, next_number)
 
 
-def format_export_value(value, employee):
-    work_info = EmployeeWorkInformation.objects.filter(employee_id=employee).first()
-    time_format = (
-        work_info.company_id.time_format
-        if work_info and work_info.company_id
-        else "HH:mm"
-    )
-    date_format = (
-        work_info.company_id.date_format
-        if work_info and work_info.company_id
-        else "MMM. D, YYYY"
-    )
+def export_field_label(verbose_name):
+    """
+    Django derives a boolean field's default verbose name by just replacing
+    the underscores in its field name (e.g. "is_holiday" -> "is holiday"),
+    so export column pickers built from model fields show flags like that
+    in lowercase with a stray leading "is", unlike the other, explicitly
+    labelled columns in the same list. Drop that "is " and title-case the
+    rest so it reads like the rest of the list.
+    """
+    label = str(verbose_name)
+    if label[:3].lower() == "is ":
+        label = label[3:].strip().title()
+    return label
 
+
+def format_export_value(value, time_format, date_format):
     if isinstance(value, time):
         # Convert the string to a datetime.time object
         check_in_time = datetime.strptime(str(value).split(".")[0], "%H:%M:%S").time()
@@ -1076,6 +1164,7 @@ def export_data(request, model, form_class, filter_class, file_name, perm=None):
         "second_half": _("Second Half"),
         "requested": _("Requested"),
         "approved": _("Approved"),
+        "cancel_requested": _("Cancel Requested"),
         "cancelled": _("Cancelled"),
         "rejected": _("Rejected"),
         "cancelled_and_rejected": _("Cancelled & Rejected"),
@@ -1083,6 +1172,17 @@ def export_data(request, model, form_class, filter_class, file_name, perm=None):
         "early_out": _("Early Departure"),
     }
     employee = request.user.employee_get
+    work_info = EmployeeWorkInformation.objects.filter(employee_id=employee).first()
+    time_format = (
+        work_info.company_id.time_format
+        if work_info and work_info.company_id
+        else "HH:mm"
+    )
+    date_format = (
+        work_info.company_id.date_format
+        if work_info and work_info.company_id
+        else "MMM. D, YYYY"
+    )
 
     from horilla.http.response import HorillaRedirect
 
@@ -1098,9 +1198,18 @@ def export_data(request, model, form_class, filter_class, file_name, perm=None):
 
     form = form_class()
     model_fields = model._meta.get_fields()
+    # An export of per-employee records is limited to the requester's own and
+    # their team's unless they hold the model's view permission, which is the
+    # default for callers that name no `perm`. Models with no employee_id
+    # (holidays, candidates) have nothing to scope by here.
+    if perm is None and any(f.name == "employee_id" for f in model._meta.fields):
+        perm = f"{model._meta.app_label}.view_{model._meta.model_name}"
     export_objects = filter_class(request.GET).qs
+    # What a request may select by id: the scoped set, not the whole model.
+    selectable_objects = model.objects.all()
     if perm:
         export_objects = filtersubordinates(request, export_objects, perm)
+        selectable_objects = filtersubordinates(request, selectable_objects, perm)
 
     # If the caller selected specific rows in the list view (instance_ids),
     # export exactly those - not whatever the filter fields happen to match -
@@ -1113,7 +1222,7 @@ def export_data(request, model, form_class, filter_class, file_name, perm=None):
         with contextlib.suppress(ValueError, SyntaxError):
             instance_ids = ast.literal_eval(instance_ids)
             if instance_ids:
-                export_objects = model.objects.filter(pk__in=instance_ids)
+                export_objects = selectable_objects.filter(pk__in=instance_ids)
                 has_instance_ids = True
 
     selected_fields = request.GET.getlist("selected_fields")
@@ -1123,13 +1232,34 @@ def export_data(request, model, form_class, filter_class, file_name, perm=None):
         if not has_instance_ids:
             ids = request.GET.get("ids", "[]")
             id_list = json.loads(ids)
-            export_objects = model.objects.filter(id__in=id_list)
+            export_objects = selectable_objects.filter(id__in=id_list)
 
-    for field in form.fields["selected_fields"].choices:
-        value = field[0]
-        key = field[1]
-        if value in selected_fields:
-            selected_columns.append((value, key))
+    choices_map = dict(form.fields["selected_fields"].choices)
+    for value in selected_fields:
+        if value in choices_map:
+            selected_columns.append((value, choices_map[value]))
+
+    select_related_paths = set()
+    for field_name in selected_fields:
+        parts = field_name.split("__")
+        relation_parts = parts[:-1] if len(parts) > 1 else parts
+        valid_parts = []
+        current_model = model
+        for part in relation_parts:
+            try:
+                field = current_model._meta.get_field(part)
+            except FieldDoesNotExist:
+                valid_parts = []
+                break
+            if not field.is_relation:
+                valid_parts = []
+                break
+            valid_parts.append(part)
+            current_model = field.related_model
+        if valid_parts:
+            select_related_paths.add("__".join(valid_parts))
+    if select_related_paths:
+        export_objects = export_objects.select_related(*select_related_paths)
 
     for field_name, verbose_name in selected_columns:
         if field_name in selected_fields:
@@ -1153,7 +1283,7 @@ def export_data(request, model, form_class, filter_class, file_name, perm=None):
                     value = _(value.title())
 
                 # Check if the type of 'value' is time
-                value = format_export_value(value, employee)
+                value = format_export_value(value, time_format, date_format)
                 # Employee-entered text reaching a spreadsheet cell can
                 # execute when the file is opened (=HYPERLINK(...) will
                 # exfiltrate neighbouring cells), so guard every value at the
@@ -1440,27 +1570,9 @@ def is_company_leave(input_date):
     Args:
         input_date (datetime.date): The date to check.
     Returns:
-        CompanyLeaves or bool: The CompanyLeaves object if the date is a company leave, otherwise False.
+        bool: True if the date is a company leave, otherwise False.
     """
-    # Calculate the week number within the month (0-4) and weekday (0 for Monday to 6 for Sunday)
-    first_day_of_month = input_date.replace(day=1)
-    adjusted_day = (
-        input_date.day + first_day_of_month.weekday()
-    )  # Adjust day based on first day of the month
-    date_week_no = (adjusted_day - 1) // 7  # Calculate the week number (0-based)
-    date_week_day = input_date.weekday()  # Get weekday (0 for Monday to 6 for Sunday)
-
-    # Query for company leaves that match the week number and weekday
-    company_leave = CompanyLeaves.objects.filter(
-        Q(
-            based_on_week=None, based_on_week_day=date_week_day
-        )  # Match week-independent leaves
-        | Q(
-            based_on_week=date_week_no, based_on_week_day=date_week_day
-        )  # Match specific week and weekday
-    ).first()
-
-    return company_leave if company_leave else False
+    return input_date in get_company_leave_dates(input_date.year)
 
 
 def get_date_range(start_date, end_date):
@@ -1493,10 +1605,12 @@ def get_holiday_dates(range_start: date, range_end: date, employee=None) -> list
     """
     :return: this functions returns a list of all holiday dates.
     """
-    pay_range_dates = get_date_range(start_date=range_start, end_date=range_end)
-    query = Q()
-    for check_date in pay_range_dates:
-        query |= Q(start_date__lte=check_date, end_date__gte=check_date)
+    # A holiday counts when any of its days falls in the range, i.e. when the two ranges overlap. That
+    # is one pair of comparisons, not one OR clause per day of the range (365 for a year).
+    if range_start <= range_end:
+        query = Q(start_date__lte=range_end, end_date__gte=range_start)
+    else:
+        query = Q()
     holidays = Holidays.objects.filter(query)
     if employee is not None:
         holidays = holidays.filter(Q(is_specific=False) | Q(employees=employee))
@@ -1521,9 +1635,11 @@ def get_company_leave_dates(year):
         based_on_week_day = company_leave.based_on_week_day
         for month in range(1, 13):
             if based_on_week is not None:
-                # Set Sunday as the first day of the week
-                calendar.setfirstweekday(6)
-                month_calendar = calendar.monthcalendar(year, month)
+                month_calendar = calendar.Calendar(firstweekday=6).monthdayscalendar(
+                    year, month
+                )
+                if int(based_on_week) >= len(month_calendar):
+                    continue
                 weeks = month_calendar[int(based_on_week)]
                 weekdays_in_weeks = [day for day in weeks if day != 0]
                 for day in weekdays_in_weeks:
@@ -1536,17 +1652,13 @@ def get_company_leave_dates(year):
                     ):
                         company_leave_dates.append(leave_date)
             else:
-                # Set Monday as the first day of the week
-                calendar.setfirstweekday(0)
-                month_calendar = calendar.monthcalendar(year, month)
-                for week in month_calendar:
-                    if week[int(based_on_week_day)] != 0:
-                        leave_date = datetime.strptime(
-                            f"{year}-{month:02}-{week[int(based_on_week_day)]:02}",
-                            "%Y-%m-%d",
-                        ).date()
-                        if leave_date not in company_leave_dates:
-                            company_leave_dates.append(leave_date)
+                for day in range(1, calendar.monthrange(year, month)[1] + 1):
+                    leave_date = date(year, month, day)
+                    if (
+                        leave_date.weekday() == int(based_on_week_day)
+                        and leave_date not in company_leave_dates
+                    ):
+                        company_leave_dates.append(leave_date)
     return company_leave_dates
 
 
@@ -1557,8 +1669,41 @@ def get_working_days(start_date, end_date, employee=None):
     Args:
         start_date (_type_): the start date from the data needed
         end_date (_type_): the end date till the date needed
-        employee: Optional Employee instance to scope specific holidays.
+        employee: Optional Employee instance; the days then follow the roster.
     """
+
+    # One employee's payslip asks this for the same period several times; the answer is kept on
+    # the employee instance, so it lives only as long as the run that holds that instance.
+    cache = (
+        employee.__dict__.setdefault("_working_days_cache", {})
+        if employee is not None
+        else None
+    )
+    if cache is not None and (start_date, end_date) in cache:
+        found = cache[(start_date, end_date)]
+        return {
+            key: list(value) if isinstance(value, list) else value
+            for key, value in found.items()
+        }
+
+    if employee is not None:
+        roster = resolve_days([employee], start_date, end_date)
+        resolved = (
+            roster.days(employee, start_date, end_date)
+            if start_date <= end_date
+            else []
+        )
+        working_days = [day.day for day in resolved if day.is_working]
+        result = {
+            "total_working_days": len(working_days),
+            "working_days_on": working_days,
+            "company_leave_dates": [day.day for day in resolved if not day.is_working],
+        }
+        cache[(start_date, end_date)] = {
+            key: list(value) if isinstance(value, list) else value
+            for key, value in result.items()
+        }
+        return result
 
     holiday_dates = get_holiday_dates(start_date, end_date, employee)
 
@@ -1567,8 +1712,11 @@ def get_working_days(start_date, end_date, employee=None):
     company_leave_dates = (
         list(
             set(
-                get_company_leave_dates(start_date.year)
-                + get_company_leave_dates(end_date.year)
+                [
+                    day
+                    for year in {start_date.year, end_date.year}
+                    for day in get_company_leave_dates(year)
+                ]
             )
         )
         + holiday_dates
@@ -1587,7 +1735,7 @@ def get_working_days(start_date, end_date, employee=None):
     working_days_between_ranges = list(set(date_range) - set(company_leave_dates))
     total_working_days = len(working_days_between_ranges)
 
-    return {
+    result = {
         # Total working days on that period
         "total_working_days": total_working_days,
         # All the working dates between the start and end date
@@ -1595,6 +1743,12 @@ def get_working_days(start_date, end_date, employee=None):
         # All the company/holiday leave dates between the range
         "company_leave_dates": company_leave_dates,
     }
+    if cache is not None:
+        cache[(start_date, end_date)] = {
+            key: list(value) if isinstance(value, list) else value
+            for key, value in result.items()
+        }
+    return result
 
 
 def get_next_month_same_date(date_obj):
@@ -1607,6 +1761,18 @@ def get_next_month_same_date(date_obj):
     day = date_copy.day
     total_days_in_month = calendar.monthrange(year, month)[1]
     day = min(day, total_days_in_month)
+    return date(day=day, month=month, year=year)
+
+
+def get_nth_month_same_date(start_date, months):
+    """
+    Date `months` months after `start_date`, keeping the start day where the
+    month has it and clamping to the month's last day where it does not.
+    """
+    month_index = start_date.month - 1 + months
+    year = start_date.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(start_date.day, calendar.monthrange(year, month)[1])
     return date(day=day, month=month, year=year)
 
 
@@ -1811,3 +1977,651 @@ def generate_otp():
         str: A 6-digit random OTP as a string.
     """
     return str(random.randint(100000, 999999))
+
+
+class FriendlyTagText(str):
+    """Marks a filter-tag label/value that is already display-ready, so the
+    `tag_label`/`tag_value` template filters don't re-derive it from the raw
+    query key (which would expose lookups like `gte`/`lte`)."""
+
+
+# Query values that mean something specific to attendance and read better as
+# the label users see elsewhere in the UI than as the raw choice key.
+_ATTENDANCE_CONDITION_LABELS = {
+    "late_come": "Late Arrival",
+    "early_out": "Early Departure",
+    "on_time": "On Time",
+}
+_RANGE_SUFFIXES = {"__gte": "From", "__lte": "To"}
+
+
+def _friendly_date(value):
+    try:
+        return date.fromisoformat(str(value)).strftime("%d %b %Y")
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def humanize_filter_tags(data_dict, filter_class=None):
+    """
+    Display-only pass over the filter-tag dict built for the active-filter
+    tags. The query string and FilterSet are untouched -- this only changes
+    what is shown:
+
+    * a `<field>__gte` / `<field>__lte` pair becomes ONE tag carrying a
+      readable date or date range, stored under the `__gte` key (the `__lte`
+      key is reported in `extras` so removing the tag clears both);
+    * `type` / `attendance_status` choices show "Late Arrival" /
+      "Early Departure" / "On Time" under an "Attendance" label;
+    * any other tag whose filter in `filter_class` has its own label and
+      choices reads as the filter form does ("OT Approved?: Yes"), not as
+      the query key ("Attendance overtime approve: True").
+
+    Returns (data_dict, labels, extras): `labels` maps tag key -> label,
+    `extras` maps tag key -> the extra key(s) its clear (x) must also clear.
+    """
+    labels, extras = {}, {}
+
+    for key in list(data_dict):
+        if not key.endswith("__gte"):
+            continue
+        base = key[: -len("__gte")]
+        lte_key = f"{base}__lte"
+        start = data_dict[key][0] if data_dict.get(key) else None
+        end = data_dict[lte_key][0] if data_dict.get(lte_key) else None
+        if not _is_date_like(start) or (end and not _is_date_like(end)):
+            continue
+        if start and end and start != end:
+            text = f"{_friendly_date(start)} – {_friendly_date(end)}"
+        elif start and end:
+            text = _friendly_date(start)
+        elif start:
+            text = _("From %(d)s") % {"d": _friendly_date(start)}
+        else:
+            continue
+        data_dict[key] = [FriendlyTagText(text)]
+        labels[key] = FriendlyTagText(_range_base_label(base))
+        if lte_key in data_dict:
+            data_dict.pop(lte_key)
+            extras[key] = lte_key
+
+    for key in list(data_dict):
+        if key.endswith("__lte") and _is_date_like(data_dict[key][0]):
+            # lone "until" date (no matching __gte left in the dict)
+            base = key[: -len("__lte")]
+            data_dict[key] = [
+                FriendlyTagText(
+                    _("Until %(d)s") % {"d": _friendly_date(data_dict[key][0])}
+                )
+            ]
+            labels[key] = FriendlyTagText(_range_base_label(base))
+
+    for key in ("type", "attendance_status"):
+        values = data_dict.get(key)
+        if values and all(v in _ATTENDANCE_CONDITION_LABELS for v in values):
+            data_dict[key] = [
+                FriendlyTagText(_(_ATTENDANCE_CONDITION_LABELS[v])) for v in values
+            ]
+            labels[key] = FriendlyTagText(_("Attendance"))
+
+    _word_tags_as_filters(data_dict, labels, filter_class)
+    return data_dict, labels, extras
+
+
+def _word_tags_as_filters(data_dict, labels, filter_class):
+    """
+    Give each tag not worded above its filter's own label, and its choice's
+    name in place of the raw value, as the filter form shows them.
+    """
+    filters = getattr(filter_class, "base_filters", None) or {}
+    model = getattr(getattr(filter_class, "_meta", None), "model", None)
+    for key, values in data_dict.items():
+        filter_ = filters.get(key)
+        if filter_ is None or key in labels:
+            continue
+        label = _filter_own_label(filter_, model)
+        if label:
+            labels[key] = FriendlyTagText(force_str(label))
+        choices = {
+            str(value): name
+            for value, name in filter_.extra.get("choices") or ()
+            if value not in ("", None)
+        }
+        if choices and isinstance(values, list):
+            data_dict[key] = [
+                (
+                    FriendlyTagText(force_str(choices[value]))
+                    if isinstance(value, str) and value in choices
+                    else value
+                )
+                for value in values
+            ]
+
+
+def _filter_own_label(filter_, model):
+    """
+    The label the filter was given, or None when it is only django-filter's
+    stand-in made from the lookup path ("Employee work info department"),
+    which reads worse than the generic tag label.
+    """
+    from django_filters.utils import label_for_filter
+
+    label = filter_.label
+    if not label or model is None or not filter_.field_name:
+        return label
+    try:
+        made_up = label_for_filter(
+            model, filter_.field_name, filter_.lookup_expr, filter_.exclude
+        )
+    except Exception:  # a lookup django-filter can't name: keep the label
+        return label
+    return None if force_str(label) == force_str(made_up) else label
+
+
+def _is_date_like(value):
+    try:
+        date.fromisoformat(str(value))
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _range_base_label(base):
+    name = base.split("__")[-1]
+    return name.replace("_", " ").capitalize()
+
+
+WEEKDAY_NAMES = [name for name, _label in DAY]
+NIGHT_SHIFT_CUTOFF = time(12, 0)
+
+
+@dataclass(frozen=True)
+class ResolvedDay:
+    """
+    The outcome of resolving one employee on one date.
+
+    Attributes:
+        day: the date resolved.
+        kind: "working", "week_off", "holiday" or "company_leave".
+        source: "manual", "request", "rotation", "holiday", "company_leave" or "default".
+        shift: the EmployeeShift in force, or None.
+        start: shift start time, or None.
+        end: shift end time, or None.
+        min_hours: minimum working hours as "HH:MM".
+        is_night: True when the start time is later than the end time.
+        holiday_name: name of the holiday on this date, if any.
+    """
+
+    day: date
+    kind: str
+    source: str
+    shift: object = None
+    start: time = None
+    end: time = None
+    min_hours: str = "00:00"
+    is_night: bool = False
+    holiday_name: str = ""
+
+    @property
+    def is_working(self):
+        return self.kind == "working"
+
+
+def _employee_ids(employees):
+    """
+    Normalise employees to a list of ids.
+
+    Parameters:
+        employees: a queryset, or an iterable of Employee instances or ids.
+
+    Returns:
+        list of employee ids.
+    """
+    if hasattr(employees, "values_list"):
+        return list(employees.values_list("pk", flat=True))
+    return [getattr(employee, "pk", employee) for employee in employees]
+
+
+def _is_night(start, end):
+    return bool(start and end and start > end)
+
+
+def _holiday_occurrences(holiday, start, end):
+    """
+    The dates of a holiday that fall inside a range.
+
+    Parameters:
+        holiday: a Holidays instance.
+        start: first date of the range.
+        end: last date of the range.
+
+    Returns:
+        list of dates. A recurring holiday is matched by month and day in every year.
+    """
+    first = holiday.start_date
+    last = holiday.end_date or first
+    if not holiday.recurring:
+        begin = max(first, start)
+        finish = min(last, end)
+        return [begin + timedelta(days=i) for i in range((finish - begin).days + 1)]
+    span = min((last - first).days, 365)
+    found = []
+    for year in range(start.year - 1, end.year + 1):
+        try:
+            anchor = date(year, first.month, first.day)
+        except ValueError:
+            anchor = date(year, 2, 28)
+        for offset in range(span + 1):
+            current = anchor + timedelta(days=offset)
+            if start <= current <= end:
+                found.append(current)
+    return found
+
+
+class ResolvedRoster:
+    """
+    Roster resolution for a set of employees over a date range, loaded once.
+
+    Parameters:
+        employee_ids: ids of the employees to resolve.
+        start: first date of the range.
+        end: last date of the range.
+        include_drafts: when True, unpublished roster rows count too.
+    """
+
+    def __init__(self, employee_ids, start, end, include_drafts=False):
+        self.start = start
+        self.end = end
+        self._employee_ids = set(employee_ids)
+        self._cache = {}
+        self._default_off_cache = {}
+        self._load_rows(include_drafts)
+        self._load_default_shifts()
+        self._load_schedules()
+        self._load_holidays()
+        self._load_company_leaves()
+
+    def _load_rows(self, include_drafts):
+        rows = Roster.objects.filter(
+            employee_id__in=self._employee_ids,
+            date__range=(self.start, self.end),
+        ).select_related("shift")
+        if not include_drafts:
+            rows = rows.filter(is_published=True)
+        self._rows = {}
+        self._rows_by_employee = {}
+        for row in rows:
+            self._rows[(row.employee_id, row.date)] = row
+            self._rows_by_employee.setdefault(row.employee_id, []).append(row)
+
+    def _load_default_shifts(self):
+        self._default_shift_ids = dict(
+            EmployeeWorkInformation.objects.filter(
+                employee_id__in=self._employee_ids
+            ).values_list("employee_id", "shift_id")
+        )
+
+    def _load_schedules(self):
+        shift_ids = {row.shift_id for row in self._rows.values() if row.shift_id}
+        shift_ids |= {
+            shift_id for shift_id in self._default_shift_ids.values() if shift_id
+        }
+        self._shifts = {
+            shift.pk: shift for shift in EmployeeShift.objects.filter(pk__in=shift_ids)
+        }
+        schedules = EmployeeShiftSchedule.objects.filter(
+            shift_id__in=shift_ids
+        ).select_related("day")
+        self._schedules = {
+            (schedule.shift_id_id, WEEKDAY_NAMES.index(schedule.day.day)): schedule
+            for schedule in schedules
+        }
+
+    def _load_holidays(self):
+        holidays = Holidays.objects.filter(
+            Q(recurring=True)
+            | (
+                Q(start_date__lte=self.end)
+                & (
+                    Q(end_date__gte=self.start)
+                    | Q(end_date__isnull=True, start_date__gte=self.start)
+                )
+            )
+        )
+        self._holiday_days = {}
+        self._global_holiday_dates = set()
+        specific_days = {}
+        specific_ids = []
+        for holiday in holidays:
+            if holiday.is_specific:
+                specific_ids.append(holiday.pk)
+            for day in _holiday_occurrences(holiday, self.start, self.end):
+                self._holiday_days.setdefault(day, []).append(
+                    (holiday.pk, holiday.name, holiday.is_specific)
+                )
+                if holiday.is_specific:
+                    specific_days.setdefault(holiday.pk, set()).add(day)
+                else:
+                    self._global_holiday_dates.add(day)
+        self._specific_pairs = set()
+        self._employee_specific_days = {}
+        if specific_ids:
+            self._specific_pairs = set(
+                Holidays.employees.through.objects.filter(
+                    holidays_id__in=specific_ids,
+                    employee_id__in=self._employee_ids,
+                ).values_list("holidays_id", "employee_id")
+            )
+            for holiday_id, employee_id in self._specific_pairs:
+                self._employee_specific_days.setdefault(employee_id, set()).update(
+                    specific_days.get(holiday_id, ())
+                )
+
+    def _load_company_leaves(self):
+        self._company_leave_dates = {
+            leave_date
+            for year in range(self.start.year, self.end.year + 1)
+            for leave_date in get_company_leave_dates(year)
+            if self.start <= leave_date <= self.end
+        }
+
+    def _holiday_name(self, employee_id, day):
+        for holiday_id, name, specific in self._holiday_days.get(day, ()):
+            if not specific or (holiday_id, employee_id) in self._specific_pairs:
+                return name
+        return ""
+
+    def _row_day(self, row, day, holiday_name):
+        if row.is_off:
+            return ResolvedDay(
+                day=day, kind="week_off", source=row.source, holiday_name=holiday_name
+            )
+        schedule = self._schedules.get((row.shift_id, day.weekday()))
+        start = row.start_time or (schedule.start_time if schedule else None)
+        end = row.end_time or (schedule.end_time if schedule else None)
+        min_hours = row.minimum_working_hour or (
+            schedule.minimum_working_hour if schedule else "00:00"
+        )
+        return ResolvedDay(
+            day=day,
+            kind="working",
+            source=row.source,
+            shift=row.shift,
+            start=start,
+            end=end,
+            min_hours=min_hours,
+            is_night=_is_night(start, end),
+            holiday_name=holiday_name,
+        )
+
+    def _shift_has_schedule(self, shift_id):
+        """
+        Whether a shift has a schedule on any weekday.
+
+        A shift with none says nothing about which days are worked, so it falls back to
+        company leave for week-offs, as before 2.5.0, instead of making every day off.
+        """
+        if not hasattr(self, "_scheduled_shift_ids"):
+            self._scheduled_shift_ids = {
+                scheduled_id for (scheduled_id, _weekday) in self._schedules
+            }
+        return shift_id in self._scheduled_shift_ids
+
+    def _default_day(self, employee_id, day):
+        shift_id = self._default_shift_ids.get(employee_id)
+        if not shift_id:
+            return ResolvedDay(day=day, kind="working", source="default")
+        shift = self._shifts.get(shift_id)
+        if not self._shift_has_schedule(shift_id):
+            return ResolvedDay(day=day, kind="working", source="default", shift=shift)
+        schedule = self._schedules.get((shift_id, day.weekday()))
+        if schedule is None:
+            return ResolvedDay(day=day, kind="week_off", source="default", shift=shift)
+        return ResolvedDay(
+            day=day,
+            kind="working",
+            source="default",
+            shift=shift,
+            start=schedule.start_time,
+            end=schedule.end_time,
+            min_hours=schedule.minimum_working_hour,
+            is_night=_is_night(schedule.start_time, schedule.end_time),
+        )
+
+    def _resolve(self, employee_id, day):
+        row = self._rows.get((employee_id, day))
+        usable_row = row is not None and (row.is_off or row.shift_id)
+        holiday_name = self._holiday_name(employee_id, day)
+        if usable_row and row.source == "manual":
+            return self._row_day(row, day, holiday_name)
+        if holiday_name:
+            return ResolvedDay(
+                day=day, kind="holiday", source="holiday", holiday_name=holiday_name
+            )
+        if day in self._company_leave_dates:
+            return ResolvedDay(day=day, kind="company_leave", source="company_leave")
+        if usable_row:
+            return self._row_day(row, day, "")
+        return self._default_day(employee_id, day)
+
+    def day(self, employee, day):
+        """
+        Resolve one employee on one date.
+
+        Parameters:
+            employee: an Employee instance or id loaded in this roster.
+            day: a date inside the loaded range.
+
+        Returns:
+            ResolvedDay
+        """
+        employee_id = getattr(employee, "pk", employee)
+        if not self.start <= day <= self.end:
+            raise ValueError("Date is outside the loaded range")
+        if employee_id not in self._employee_ids:
+            raise ValueError("Employee was not loaded")
+        key = (employee_id, day)
+        if key not in self._cache:
+            self._cache[key] = self._resolve(employee_id, day)
+        return self._cache[key]
+
+    def row(self, employee, day):
+        """
+        The roster row loaded for one employee on one date.
+
+        Parameters:
+            employee: an Employee instance or id loaded in this roster.
+            day: a date inside the loaded range.
+
+        Returns:
+            Roster instance, or None when the employee has no row that day.
+        """
+        return self._rows.get((getattr(employee, "pk", employee), day))
+
+    def days(self, employee, start, end):
+        """
+        Resolve one employee over a range of dates.
+
+        Parameters:
+            employee: an Employee instance or id loaded in this roster.
+            start: first date.
+            end: last date.
+
+        Returns:
+            list of ResolvedDay, one per date.
+        """
+        return [
+            self.day(employee, start + timedelta(days=offset))
+            for offset in range((end - start).days + 1)
+        ]
+
+    def off_dates(self, employee, start, end):
+        """
+        The non-working dates of one employee in a range.
+
+        Parameters:
+            employee: an Employee instance or id loaded in this roster.
+            start: first date.
+            end: last date.
+
+        Returns:
+            dict of date to kind ("week_off", "holiday" or "company_leave").
+        """
+        return {
+            resolved.day: resolved.kind
+            for resolved in self.days(employee, start, end)
+            if not resolved.is_working
+        }
+
+    def _default_off_dates(self, shift_id):
+        """
+        The dates of the range on which a default shift has no schedule.
+
+        Parameters:
+            shift_id: id of the default shift, or None.
+
+        Returns:
+            frozenset of dates; empty when there is no default shift.
+        """
+        if not shift_id or not self._shift_has_schedule(shift_id):
+            return frozenset()
+        if shift_id not in self._default_off_cache:
+            scheduled = {
+                weekday
+                for (scheduled_id, weekday) in self._schedules
+                if scheduled_id == shift_id
+            }
+            days = (
+                self.start + timedelta(days=offset)
+                for offset in range((self.end - self.start).days + 1)
+            )
+            self._default_off_cache[shift_id] = frozenset(
+                day for day in days if day.weekday() not in scheduled
+            )
+        return self._default_off_cache[shift_id]
+
+    def off_sets(self, employee):
+        """
+        The holiday dates and week-off dates of one employee over the loaded range.
+
+        Gives the same dates as resolving every day, without building a result per day.
+
+        Parameters:
+            employee: an Employee instance or id loaded in this roster.
+
+        Returns:
+            tuple of (holidays, week_offs), each a set of dates. A manual roster row on a
+            holiday takes that date out of the holidays.
+        """
+        employee_id = getattr(employee, "pk", employee)
+        if employee_id not in self._employee_ids:
+            raise ValueError("Employee was not loaded")
+        manual_working, manual_off, other_working, other_off = (
+            set(),
+            set(),
+            set(),
+            set(),
+        )
+        for row in self._rows_by_employee.get(employee_id, ()):
+            if not (row.is_off or row.shift_id):
+                continue
+            if row.source == "manual":
+                (manual_off if row.is_off else manual_working).add(row.date)
+            else:
+                (other_off if row.is_off else other_working).add(row.date)
+        manual = manual_working | manual_off
+        holidays = (
+            self._global_holiday_dates
+            | self._employee_specific_days.get(employee_id, set())
+        ) - manual
+        company = self._company_leave_dates - manual - holidays
+        taken = manual | holidays | company | other_working | other_off
+        default = (
+            self._default_off_dates(self._default_shift_ids.get(employee_id)) - taken
+        )
+        week_offs = (
+            manual_off | company | (other_off - manual - holidays - company) | default
+        )
+        return holidays, week_offs
+
+    def shift_days(self, employee, start, end, only_changed=False):
+        """
+        The working dates of one employee in a range.
+
+        Parameters:
+            employee: an Employee instance or id loaded in this roster.
+            start: first date.
+            end: last date.
+            only_changed: when True, leave out days that follow the default shift.
+
+        Returns:
+            dict of date to ResolvedDay.
+        """
+        return {
+            resolved.day: resolved
+            for resolved in self.days(employee, start, end)
+            if resolved.is_working
+            and not (only_changed and resolved.source == "default")
+        }
+
+    def shift_day_for_punch(self, employee, punch, yesterday_open=False):
+        """
+        The shift day a clock-in belongs to.
+
+        A punch at or after noon belongs to its own date. An earlier punch belongs to the
+        previous date only when that day is a working night shift and the punch is before
+        its end time, or its attendance is still open.
+
+        Parameters:
+            employee: an Employee instance or id loaded in this roster.
+            punch: the datetime of the punch. Yesterday must be inside the loaded range.
+            yesterday_open: True when yesterday's attendance has no clock-out yet.
+
+        Returns:
+            tuple of the attendance date and its ResolvedDay.
+        """
+        today = punch.date()
+        punch_time = punch.time()
+        if punch_time >= NIGHT_SHIFT_CUTOFF:
+            return today, self.day(employee, today)
+        yesterday = today - timedelta(days=1)
+        previous = self.day(employee, yesterday)
+        if (
+            previous.is_working
+            and previous.is_night
+            and (yesterday_open or (previous.end and punch_time < previous.end))
+        ):
+            return yesterday, previous
+        return today, self.day(employee, today)
+
+
+def resolve_days(employees, start, end, include_drafts=False):
+    """
+    Load the roster resolution for many employees over a date range, once.
+
+    Parameters:
+        employees: a queryset, or an iterable of Employee instances or ids.
+        start: first date of the range.
+        end: last date of the range.
+        include_drafts: when True, unpublished roster rows count too.
+
+    Returns:
+        ResolvedRoster
+    """
+    return ResolvedRoster(_employee_ids(employees), start, end, include_drafts)
+
+
+def off_employee_ids(employee_ids, day):
+    """
+    The employees whose roster does not have them working on a date.
+
+    Parameters:
+        employee_ids: ids of the employees.
+        day: the date.
+
+    Returns:
+        set of ids resolved as a week off, a holiday or a company leave that day.
+    """
+    employee_ids = list(employee_ids)
+    roster = resolve_days(employee_ids, day, day)
+    return {pk for pk in employee_ids if not roster.day(pk, day).is_working}

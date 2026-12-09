@@ -48,11 +48,12 @@ from horilla.decorators import (
     permission_required,
 )
 from horilla.group_by import group_by_queryset
-from horilla.http.response import HorillaRedirect
+from horilla.http.response import HorillaRedirect, with_bulk_result
 from horilla.methods import handle_no_permission
 from horilla_auth.models import HorillaUser
 from horilla_automations.methods.methods import generate_choices
 from horilla_automations.methods.serialize import serialize_form
+from horilla_views.models import ActiveTab
 from notifications.signals import notify
 from pms.filters import (
     ActualKeyResultFilter,
@@ -516,6 +517,12 @@ def objective_delete(request, obj_id):
     """
     try:
         objective = Objective.objects.get(id=obj_id)
+        if not (
+            request.user.has_perm("pms.delete_employeeobjective")
+            or request.user.employee_get in objective.managers.all()
+        ):
+            messages.info(request, _("You don't have permission."))
+            return HttpResponse("<script>$('#reloadMessagesButton').click();</script>")
         if not objective.employee_objective.exists():
             objective.delete()
             messages.success(
@@ -594,6 +601,12 @@ def assignees_remove(request, obj_id, emp_id):
     HttpResponse indicating success.
     """
     objective = get_object_or_404(Objective, id=obj_id)
+    if not (
+        request.user.has_perm("pms.delete_employeeobjective")
+        or request.user.employee_get in objective.managers.all()
+    ):
+        messages.info(request, _("You don't have permission."))
+        return HttpResponse("<script>$('#reloadMessagesButton').click();</script>")
     get_object_or_404(
         EmployeeObjective, employee_id=emp_id, objective_id=obj_id
     ).delete()
@@ -1233,6 +1246,13 @@ def archive_employee_objective(request, emp_obj_id):
         return HorillaRedirect(
             request, message=_("No Employee Objective found matching the query.")
         )
+    if not (
+        request.user.has_perm("pms.delete_employeeobjective")
+        or request.user.employee_get in emp_objective.objective_id.managers.all()
+        or request.user.employee_get == emp_objective.employee_id
+    ):
+        messages.info(request, _("You don't have permission."))
+        return HorillaRedirect(request)
 
     if emp_objective.archive:
         emp_objective.archive = False
@@ -1264,6 +1284,13 @@ def delete_employee_objective(request, emp_obj_id):
         return HorillaRedirect(
             request, message=_("No Employee Objective found matching the query.")
         )
+    if not (
+        request.user.has_perm("pms.delete_employeeobjective")
+        or request.user.employee_get in emp_objective.objective_id.managers.all()
+        or request.user.employee_get == emp_objective.employee_id
+    ):
+        messages.info(request, _("You don't have permission."))
+        return HorillaRedirect(request)
 
     employee = emp_objective.employee_id
     objective = emp_objective.objective_id
@@ -1504,6 +1531,19 @@ def key_result_update(request, id):
 
     key_result = EmployeeKeyResult.objects.filter(id=id).first()
     if not key_result:
+        return HttpResponse()
+    emp_objective = key_result.employee_objective_id
+    if not (
+        request.user.has_perm("pms.update_employeekeyresult")
+        or (
+            emp_objective
+            and (
+                request.user.employee_get in emp_objective.objective_id.managers.all()
+                or request.user.employee_get == emp_objective.employee_id
+            )
+        )
+    ):
+        messages.info(request, _("You don't have permission."))
         return HttpResponse()
     key_result_form = KeyResultForm(instance=key_result)
     context = {"key_result_form": key_result_form, "key_result_id": key_result.id}
@@ -1872,22 +1912,25 @@ def feedback_detailed_view(request, id, **kwargs):
     if is_have_perm:
         feedback_started = Answer.objects.filter(feedback_id=id)
         employees = feedback.requested_employees()
-        yes = []
-        no = []
-        for employee in employees:
-            if Answer.objects.filter(
-                feedback_id=feedback, employee_id=employee
-            ).exists():
-                yes.append(employee)
-            else:
-                no.append(employee)
+        answered_ids = set(
+            Answer.objects.filter(feedback_id=feedback).values_list(
+                "employee_id", flat=True
+            )
+        )
+        yes = [employee for employee in employees if employee.id in answered_ids]
+        no = [employee for employee in employees if employee.id not in answered_ids]
         employee_statics = {"yes": yes, "no": no}
+        active_tab = ActiveTab.objects.filter(
+            created_by=request.user, path=request.path
+        ).first()
         context = {
             "feedback": feedback,
             "feedback_started": feedback_started,
             "feedback_status": Feedback.STATUS_CHOICES,
             "employee_statics": employee_statics,
+            "answered_ids": answered_ids,
             "today": datetime.datetime.today().date(),
+            "active_tab": active_tab.tab_target if active_tab else "",
         }
         return render(request, "feedback/feedback_detailed_view.html", context)
     return handle_no_permission(request)
@@ -2042,6 +2085,58 @@ def feedback_answer_post(request, id):
         return redirect(reverse("feedback-view"))
 
 
+FEEDBACK_YES_NO = (("yes", _("Yes")), ("no", _("No")))
+FEEDBACK_LIKERT = (
+    ("Strongly Disagree", _("Strongly Disagree")),
+    ("Disagree", _("Disagree")),
+    ("Neutral", _("Neutral")),
+    ("Agree", _("Agree")),
+    ("Strongly Agree", _("Strongly Agree")),
+)
+FEEDBACK_KEY_RESULT_SCALE = (
+    ("Perfect", _("Perfect")),
+    ("Good", _("Good")),
+    ("Average", _("Average")),
+    ("Bad", _("Bad")),
+)
+
+
+def with_given_choice(choices, given):
+    """
+    Returns the (value, label) choices, adding the given answer if it is not among them.
+    """
+    choices = list(choices)
+    if given and str(given).lower() not in {value.lower() for value, label in choices}:
+        choices.append((given, given))
+    return choices
+
+
+def answer_choices(answer):
+    """
+    Returns every choice the answered question offered, for rendering the answer read-only.
+    """
+    kind = answer.question_id.question_type
+    if kind == "3":
+        choices = FEEDBACK_YES_NO
+    elif kind == "5":
+        choices = FEEDBACK_LIKERT
+    elif kind == "4":
+        choices = [
+            (value, value)
+            for option in answer.question_id.question_options.all()
+            for value in (
+                option.option_a,
+                option.option_b,
+                option.option_c,
+                option.option_d,
+            )
+            if value
+        ]
+    else:
+        return []
+    return with_given_choice(choices, (answer.answer or {}).get("answer"))
+
+
 @login_required
 def feedback_answer_view(request, id, **kwargs):
     """
@@ -2060,17 +2155,31 @@ def feedback_answer_view(request, id, **kwargs):
 
     user = request.user
     employee = Employee.objects.filter(employee_user_id=user).first()
-    answers = Answer.objects.filter(feedback_id=feedback, employee_id=employee)
-    key_result_feedback = KeyResultFeedback.objects.filter(
-        feedback_id=feedback, employee_id=employee
+    answers = (
+        Answer.objects.filter(feedback_id=feedback, employee_id=employee)
+        .select_related("question_id")
+        .prefetch_related("question_id__question_options")
+        .order_by("pk")
     )
-
-    if not answers:
-        messages.info(request, _("Feedback is not answered yet"))
-        return redirect(reverse("feedback-view"))
+    page_obj = Paginator(answers, 20).get_page(request.GET.get("page"))
+    for answer in page_obj:
+        answer.choices = answer_choices(answer)
+    key_result_feedback = []
+    if not page_obj.has_next():
+        key_result_feedback = list(
+            KeyResultFeedback.objects.filter(
+                feedback_id=feedback, employee_id=employee
+            ).select_related("key_result_id__key_result_id")
+        )
+        for key_result in key_result_feedback:
+            key_result.choices = with_given_choice(
+                FEEDBACK_KEY_RESULT_SCALE, (key_result.answer or {}).get("answer")
+            )
 
     context = {
-        "answers": answers,
+        "answers": page_obj,
+        "page_obj": page_obj,
+        "is_chunk": page_obj.number > 1,
         "feedback_id": feedback,
         "key_result_feedback": key_result_feedback,
     }
@@ -2149,6 +2258,11 @@ def feedback_detailed_view_status(request, id):
     """
     status = request.POST.get("feedback_status")
     feedback = get_object_or_404(Feedback, id=id)
+    if not check_permission_feedback_detailed_view(
+        request, feedback, perm="pms.change_feedback"
+    ):
+        messages.info(request, _("You don't have permission."))
+        return HttpResponse("<script>$('#reloadMessagesButton').click();</script>")
     answer = Answer.objects.filter(feedback_id=feedback)
     if status == "Not Started" and answer:
         messages.warning(request, _("Feedback is already started"))
@@ -2175,46 +2289,78 @@ def get_feedback_overview(request, obj_id):
     overview of feedback
     """
     feedback = Feedback.objects.filter(id=obj_id).first() if obj_id else None
-    if feedback and check_permission_feedback_detailed_view(
+    if not feedback:
+        messages.info(request, _("Feedback not found."))
+        return HorillaRedirect(request)
+    if not check_permission_feedback_detailed_view(
         request, feedback, perm="pms.view_feedback"
     ):
-        question_template = feedback.question_template_id
-        questions = question_template.question.all()
-        feedback_answers = feedback.feedback_answer.all()
-        kr_feedbacks = feedback.feedback_key_result.all()
-        feedback_overview = {}
-        for question in questions:
-            answer_list = []
-            for answer in feedback_answers:
-                if answer.question_id == question:
-                    answer_list.append(
-                        {
-                            answer.employee_id: [
-                                answer.answer,
-                                {"type": answer.question_id.question_type},
-                            ]
-                        }
-                    )
-            feedback_overview[question] = answer_list
-        for kr_feedback in kr_feedbacks:
-            answer_list = []
-            answer_list.append(
-                {kr_feedback.employee_id: [kr_feedback.answer, {"type": "6"}]}
-            )
-            feedback_overview[
-                f"Feedback about keyresult: {kr_feedback.key_result_id.key_result_id}"
-            ] = answer_list
-
-        return render(
-            request,
-            "feedback/feedback_overview.html",
-            context={"feedback_overview": feedback_overview},
-        )
-    if feedback:
         messages.info(request, _("You don't have permission."))
-    else:
-        messages.info(request, _("Feedback does not exist."))
-    return HorillaRedirect(request)
+        return HorillaRedirect(request)
+
+    questions = feedback.question_template_id.question.all().order_by("id")
+    page_obj = Paginator(questions, 10).get_page(request.GET.get("page"))
+    page_questions = list(page_obj)
+
+    answers = (
+        feedback.feedback_answer.filter(
+            question_id__in=[question.id for question in page_questions]
+        )
+        .select_related("question_id", "employee_id")
+        .order_by("pk")
+    )
+    avatars = {}
+
+    def with_avatar(employee):
+        if employee.id not in avatars:
+            avatars[employee.id] = employee.get_avatar()
+        employee.avatar_url = avatars[employee.id]
+        return employee
+
+    answers_by_question = {}
+    for answer in answers:
+        if answer.employee_id is None:
+            continue
+        answers_by_question.setdefault(answer.question_id_id, []).append(
+            {
+                with_avatar(answer.employee_id): [
+                    answer.answer,
+                    {"type": answer.question_id.question_type},
+                ]
+            }
+        )
+    feedback_overview = {
+        question: answers_by_question.get(question.id, [])
+        for question in page_questions
+    }
+
+    if not page_obj.has_next():
+        kr_feedbacks = feedback.feedback_key_result.select_related(
+            "employee_id", "key_result_id__key_result_id"
+        ).order_by("pk")
+        for kr_feedback in kr_feedbacks:
+            title = (
+                f"Feedback about keyresult: {kr_feedback.key_result_id.key_result_id}"
+            )
+            feedback_overview.setdefault(title, []).append(
+                {
+                    with_avatar(kr_feedback.employee_id): [
+                        kr_feedback.answer,
+                        {"type": "6"},
+                    ]
+                }
+            )
+
+    return render(
+        request,
+        "feedback/feedback_overview.html",
+        context={
+            "feedback_overview": feedback_overview,
+            "page_obj": page_obj,
+            "is_chunk": page_obj.number > 1,
+            "feedback": feedback,
+        },
+    )
 
 
 @login_required
@@ -2497,7 +2643,9 @@ def question_delete(request, id):
         QuestionOptions.objects.filter(question_id=question).delete()
         question.delete()
         messages.success(request, _("Question deleted successfully!"))
-        return HttpResponse("<script>reloadMessage();</script>")
+        return HttpResponse(
+            "<script>reloadMessage();$('.reload-record').click();</script>"
+        )
 
     except Question.DoesNotExist:
         error_msg = _("Question not found.")
@@ -2578,24 +2726,10 @@ def question_template_detailed_view(request, template_id, **kwargs):
     if not question_template:
         messages.error(request, _("Question template does not exist"))
         return redirect("question-template-view")
-    questions = question_template.question.all().order_by("-id")
-    question_types = ["text", "ratings", "boolean", "multi-choices", "likert"]
-    options = QuestionOptions.objects.filter(question_id__in=questions)
-
-    # passing individual form
-    question_form_list = [QuestionForm(instance=question) for question in questions]
-    context = {
-        "question_template": question_template,
-        "questions": questions,
-        "question_options": options,
-        "question_types": question_types,
-        "form": QuestionForm,
-        "form_list": question_form_list,
-    }
     return render(
         request,
         "feedback/question_template/question_template_detailed_view.html",
-        context,
+        {"question_template": question_template},
     )
 
 
@@ -2982,17 +3116,16 @@ def objective_bulk_archive(request):
     if request.GET.get("is_active") == "False":
         is_active = True
         message = _("archived")
+    done = failed = 0
     for objective_id in ids:
-        objective_obj = EmployeeObjective.objects.get(id=objective_id)
+        objective_obj = EmployeeObjective.objects.filter(id=objective_id).first()
+        if objective_obj is None:
+            failed += 1
+            continue
         objective_obj.archive = is_active
         objective_obj.save()
-        messages.success(
-            request,
-            _("{objective} is {message}").format(
-                objective=objective_obj, message=message
-            ),
-        )
-    return JsonResponse({"message": "Success"})
+        done += 1
+    return with_bulk_result(JsonResponse({"message": "Success"}), done, failed)
 
 
 @login_required
@@ -3043,26 +3176,25 @@ def feedback_bulk_archive(request):
     if request.GET.get("is_active") == "False":
         is_active = True
         message = _("archived")
+    done = failed = 0
     for feedback_id in ids:
-        feedback_id = Feedback.objects.get(id=feedback_id)
-        feedback_id.archive = is_active
-        feedback_id.save()
-        messages.success(
-            request,
-            _("{feedback} is {message}").format(feedback=feedback_id, message=message),
-        )
+        feedback = Feedback.objects.filter(id=feedback_id).first()
+        if feedback is None:
+            failed += 1
+            continue
+        feedback.archive = is_active
+        feedback.save()
+        done += 1
 
     for feedback_id in announy_ids:
-        feedback_id = AnonymousFeedback.objects.get(id=feedback_id)
-        feedback_id.archive = is_active
-        feedback_id.save()
-        messages.success(
-            request,
-            _("{feedback} is {message}").format(
-                feedback=feedback_id.feedback_subject, message=message
-            ),
-        )
-    return JsonResponse({"message": "Success"})
+        feedback = AnonymousFeedback.objects.filter(id=feedback_id).first()
+        if feedback is None:
+            failed += 1
+            continue
+        feedback.archive = is_active
+        feedback.save()
+        done += 1
+    return with_bulk_result(JsonResponse({"message": "Success"}), done, failed)
 
 
 @login_required
@@ -3587,7 +3719,7 @@ def get_keyresult_data(request):
     if key_result:
         if request.GET.get("data-update") == "target_value":
             return HttpResponse(
-                f'<input type="number" name="target_value" value="{key_result.target_value}" class="oh-input w-100 form-control test test" placeholder="Target Value" id="id_target_value">'
+                f'<input type="number" min="0" name="target_value" value="{key_result.target_value}" class="oh-input w-100 form-control test test" placeholder="Target Value" id="id_target_value">'
             )
         if request.GET.get("data-update") == "end_date":
             start_date = datetime.datetime.strptime(
@@ -3600,7 +3732,7 @@ def get_keyresult_data(request):
     else:
         if request.GET.get("data-update") == "target_value":
             return HttpResponse(
-                f'<input type="number" name="target_value" value="" class="oh-input w-100 form-control test test" placeholder="Target Value" id="id_target_value">'
+                f'<input type="number" min="0" name="target_value" value="" class="oh-input w-100 form-control test test" placeholder="Target Value" id="id_target_value">'
             )
         if request.GET.get("data-update") == "end_date":
             return HttpResponse(

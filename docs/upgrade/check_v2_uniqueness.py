@@ -44,7 +44,7 @@ for model in apps.get_models():
     if meta.proxy or not meta.managed:
         continue
 
-    def column(name):
+    def column(name, meta=meta):
         try:
             return meta.get_field(name).column
         except Exception:

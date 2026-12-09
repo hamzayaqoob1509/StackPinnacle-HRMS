@@ -3,8 +3,11 @@ views.py
 """
 
 import ast
+import calendar
 import contextlib
 import json
+import math
+import uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from io import BytesIO
@@ -20,6 +23,7 @@ from django.db.models import ProtectedError, Q
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils import timezone
 from django.utils.encoding import force_str
 from django.utils.html import format_html
 from django.utils.translation import gettext as __
@@ -30,20 +34,23 @@ from xhtml2pdf import pisa
 
 from base.filters import PenaltyFilter
 from base.forms import PenaltyAccountForm
+from base.import_template_data import import_template_frame, write_import_xlsx
 from base.methods import (
     check_manager,
     choosesubordinates,
     closest_numbers,
+    employees_in_scope,
     eval_validate,
     export_data,
     filtersubordinates,
+    filtersubordinatesemployeemodel,
     get_date_range,
     get_key_instances,
     get_pagination,
     is_holiday,
     sortby,
 )
-from base.models import CompanyLeaves, Holidays, PenaltyAccounts
+from base.models import Holidays, PenaltyAccounts
 from employee.models import Employee
 from horilla.decorators import (
     hx_request_required,
@@ -54,26 +61,34 @@ from horilla.decorators import (
     permission_required,
 )
 from horilla.group_by import group_by_queryset
-from horilla.http.response import HorillaRedirect
+from horilla.http.response import HorillaRedirect, with_bulk_result
 from horilla.methods import (
     get_horilla_model_class,
     handle_no_permission,
     remove_dynamic_url,
 )
+from horilla.week import week_start
+from leave import forecast
 from leave.decorators import *
 from leave.filters import *
 from leave.forms import *
 from leave.methods import (
     attendance_days,
-    calculate_requested_days,
-    company_leave_dates_list,
+    decide_leave_cancellation,
+    effective_requested_days,
     filter_conditional_leave_request,
-    holiday_dates_list,
     parse_excel_date,
+    request_leave_cancellation,
+    reset_available_leave,
+    reset_balance_now,
+    run_missed_resets,
 )
 from leave.models import *
-from leave.models import leave_requested_dates
-from leave.services import evaluate_leave_type_conditions
+from leave.services import (
+    charge_leave_request,
+    evaluate_leave_type_conditions,
+    refund_leave_days,
+)
 from leave.threading import LeaveMailSendThread
 from notifications.signals import notify
 
@@ -96,17 +111,8 @@ def generate_error_report(error_list, error_data, file_name):
     data_frame = pd.DataFrame(error_data, columns=error_data.keys())
     response = HttpResponse(content_type="application/ms-excel")
     response["Content-Disposition"] = f'attachment; filename="{file_name}"'
-    writer = pd.ExcelWriter(response, engine="xlsxwriter")
-    try:
-        styled_data_frame = data_frame.style.map(
-            lambda x: "text-align: center", subset=pd.IndexSlice[:, :]
-        )
-        styled_data_frame.to_excel(writer, index=False, sheet_name="Sheet1")
-    except Exception:
-        data_frame.to_excel(writer, index=False, sheet_name="Sheet1")
-    worksheet = writer.sheets["Sheet1"]
-    worksheet.set_column("A:Z", 30)
-    writer.close()
+    # Same plain .xlsx layout as the "Download Template" files
+    write_import_xlsx(data_frame, response)
 
     def get_error_sheet(request):
         remove_dynamic_url(path_info)
@@ -121,33 +127,80 @@ def generate_error_report(error_list, error_data, file_name):
     return path_info
 
 
+def _leave_type_modal_response(
+    request, form, template="leave/leave_type/leave_type_modal_form.html"
+):
+    """
+    Render the two-step leave type form for the create / update modals.
+    """
+    context = {"form": form, "post_url": request.get_full_path()}
+    return render(request, template, context)
+
+
+def _leave_type_saved_response():
+    """
+    Close the modal, show the message and reload the leave type list.
+    """
+    from horilla_views.generic.cbv.views import HorillaFormView
+
+    # HttpResponse() already reloads the open list (.reload-record), keeping
+    # its search and filters.
+    return HorillaFormView.HttpResponse()
+
+
 @login_required
 @permission_required("leave.add_leavetype")
 def leave_type_creation(request):
     """
-    function used to create leave type.
+    function used to create leave type (opens in a modal).
 
     Parameters:
     request (HttpRequest): The HTTP request object.
 
     Returns:
-    GET : return leave type creation template
-    POST : return leave view
+    GET : return the leave type modal form
+    POST : save and close the modal, or re-render the form with errors
     """
-    is_htmx = request.headers.get("HX-Request") is not None
+    if request.headers.get("HX-Request") is None:
+        return redirect("type-view")
     form = LeaveTypeForm()
     if request.method == "POST":
         form = LeaveTypeForm(request.POST, request.FILES)
         if form.is_valid():
-            leave_type = form.save()
+            form.save()
             messages.success(request, _("New leave type Created.."))
-            update_url = reverse("type-update", kwargs={"id": leave_type.id})
-            if is_htmx:
-                response = HttpResponse("", status=200)
-                response["HX-Redirect"] = update_url
-                return response
-            return redirect(update_url)
-    return render(request, "leave/leave_type/leave_type_creation.html", {"form": form})
+            return _leave_type_saved_response()
+    return _leave_type_modal_response(request, form)
+
+
+# ---- Previous (full page) workflow, replaced by the modal above ----
+# @login_required
+# @permission_required("leave.add_leavetype")
+# def leave_type_creation(request):
+#     """
+#     function used to create leave type.
+#
+#     Parameters:
+#     request (HttpRequest): The HTTP request object.
+#
+#     Returns:
+#     GET : return leave type creation template
+#     POST : return leave view
+#     """
+#     is_htmx = request.headers.get("HX-Request") is not None
+#     form = LeaveTypeForm()
+#     if request.method == "POST":
+#         form = LeaveTypeForm(request.POST, request.FILES)
+#         if form.is_valid():
+#             leave_type = form.save()
+#             messages.success(request, _("New leave type Created.."))
+#             update_url = reverse("type-update", kwargs={"id": leave_type.id})
+#             if is_htmx:
+#                 response = HttpResponse("", status=200)
+#                 response["HX-Redirect"] = update_url
+#                 return response
+#             return redirect(update_url)
+#     return render(request, "leave/leave_type/leave_type_creation.html", {"form": form})
 
 
 def paginator_qry(qryset, page_number):
@@ -262,48 +315,81 @@ def leave_type_filter(request):
 @permission_required("leave.change_leavetype")
 def leave_type_update(request, id, **kwargs):
     """
-    function used to update leave type.
+    function used to update leave type (opens in a modal).
 
     request (HttpRequest): The HTTP request object.
     id : leave type id
 
     Returns:
-    GET : return leave type update template
-    POST : return leave type view
+    GET : return the leave type modal form
+    POST : save and close the modal, or re-render the form with errors
     """
     try:
         leave_type = LeaveType.objects.get(id=id)
     except (LeaveType.DoesNotExist, OverflowError, ValueError):
         messages.error(request, _("Leave type not found"))
         return redirect("type-view")
-    is_htmx = request.headers.get("HX-Request") is not None
-    form = UpdateLeaveTypeForm(instance=leave_type)
-    compensatory = request.GET.get("compensatory")
-    redirect_url = reverse("type-view")
-    if compensatory:
-        redirect_url = compensatory_leave_settings_view
+    if request.headers.get("HX-Request") is None:
+        if request.GET.get("compensatory"):
+            return redirect(compensatory_leave_settings_view)
+        return redirect("type-view")
+    form = LeaveTypeForm(instance=leave_type)
     if request.method == "POST":
-        form_data = UpdateLeaveTypeForm(
-            request.POST, request.FILES, instance=leave_type
-        )
-        if form_data.is_valid():
-            form_data.save()
+        form = LeaveTypeForm(request.POST, request.FILES, instance=leave_type)
+        if form.is_valid():
+            form.save()
             messages.success(request, _("Leave type is updated successfully.."))
-            if is_htmx:
-                response = HttpResponse("", status=200)
-                response["HX-Trigger"] = json.dumps(
-                    {"reloadLeaveTypeList": {"target": "body"}}
-                )
-                return response
-            return redirect(redirect_url)
-        form = form_data
-    context = {
-        "form": form,
-        "title": _("Update Leave Type"),
-        "post_url": request.get_full_path(),
-        "is_htmx": is_htmx,
-    }
-    return render(request, "leave/leave_type/leave_type_update_page.html", context)
+            return _leave_type_saved_response()
+    return _leave_type_modal_response(request, form)
+
+
+# ---- Previous (full page) workflow, replaced by the modal above ----
+# @login_required
+# @permission_required("leave.change_leavetype")
+# def leave_type_update(request, id, **kwargs):
+#     """
+#     function used to update leave type.
+#
+#     request (HttpRequest): The HTTP request object.
+#     id : leave type id
+#
+#     Returns:
+#     GET : return leave type update template
+#     POST : return leave type view
+#     """
+#     try:
+#         leave_type = LeaveType.objects.get(id=id)
+#     except (LeaveType.DoesNotExist, OverflowError, ValueError):
+#         messages.error(request, _("Leave type not found"))
+#         return redirect("type-view")
+#     is_htmx = request.headers.get("HX-Request") is not None
+#     form = UpdateLeaveTypeForm(instance=leave_type)
+#     compensatory = request.GET.get("compensatory")
+#     redirect_url = reverse("type-view")
+#     if compensatory:
+#         redirect_url = compensatory_leave_settings_view
+#     if request.method == "POST":
+#         form_data = UpdateLeaveTypeForm(
+#             request.POST, request.FILES, instance=leave_type
+#         )
+#         if form_data.is_valid():
+#             form_data.save()
+#             messages.success(request, _("Leave type is updated successfully.."))
+#             if is_htmx:
+#                 response = HttpResponse("", status=200)
+#                 response["HX-Trigger"] = json.dumps(
+#                     {"reloadLeaveTypeList": {"target": "body"}}
+#                 )
+#                 return response
+#             return redirect(redirect_url)
+#         form = form_data
+#     context = {
+#         "form": form,
+#         "title": _("Update Leave Type"),
+#         "post_url": request.get_full_path(),
+#         "is_htmx": is_htmx,
+#     }
+#     return render(request, "leave/leave_type/leave_type_update_page.html", context)
 
 
 @login_required
@@ -476,23 +562,7 @@ def leave_request_creation(request, type_id=None, emp_id=None):
                 )
                 leave_request.created_by = request.user.employee_get
                 leave_request.save()
-                if leave_request.requested_days > available_leave.available_days:
-                    leave = (
-                        leave_request.requested_days - available_leave.available_days
-                    )
-                    leave_request.approved_available_days = (
-                        available_leave.available_days
-                    )
-                    available_leave.available_days = 0
-                    available_leave.carryforward_days = (
-                        available_leave.carryforward_days - leave
-                    )
-                    leave_request.approved_carryforward_days = leave
-                else:
-                    available_leave.available_days = (
-                        available_leave.available_days - leave_request.requested_days
-                    )
-                    leave_request.approved_available_days = leave_request.requested_days
+                charge_leave_request(leave_request, available_leave)
                 leave_request.status = "approved"
             if save:
                 leave_request.created_by = request.user.employee_get
@@ -725,9 +795,9 @@ def create_leave_report(request):
     else:
         company = Company.objects.filter(id=company_id).first()
 
-    leave_requests = LeaveRequest.objects.filter(status="approved").select_related(
-        "employee_id", "leave_type_id"
-    )
+    leave_requests = LeaveRequest.objects.filter(
+        status__in=["approved", "cancel_requested"]
+    ).select_related("employee_id", "leave_type_id")
     used_days_map = defaultdict(float)
     leave_request_map = defaultdict(list)
 
@@ -990,6 +1060,20 @@ def _may_act_on_leave_request(request, leave_request, perm, owner_allowed=False)
     return bool(conditional) and employee in conditional["managers"]
 
 
+def _comment_on(model, comment_id, request_id):
+    """
+    The comment, but only if it belongs to the request named in the URL.
+
+    The file-upload branch took a comment id from the query string and attached
+    files to whichever comment that was, so access to one request's comments
+    was enough to add files to another's. A missing or non-numeric id is
+    refused here too, instead of raising.
+    """
+    if not str(comment_id or "").isdigit():
+        return None
+    return model.objects.filter(id=comment_id, request_id=request_id).first()
+
+
 def _leave_decision_denied(request):
     """Denial in the shape the approve/reject callers read: the leave list
     and the calendar take the outcome from HX-Trigger's horillaMessage."""
@@ -1044,6 +1128,76 @@ def leave_request_delete(request, id):
     return redirect(reverse("request-filter"))
 
 
+def _days(value):
+    return f"{round(value or 0, 2):g}"
+
+
+def _leave_shortage(request, leave_request, available_leave, result):
+    """What the "No Available Leave" alert shows when a request does not fit the balance of its end date."""
+    now = forecast.balance_on(
+        available_leave, timezone.localdate(), exclude=leave_request
+    )
+    can_reset = bool(
+        result.can_reset_now
+        and request.user.has_perm("leave.change_availableleave")
+        and leave_request.employee_id != request.user.employee_get
+    )
+    lines = [
+        [_("Employee"), str(leave_request.employee_id)],
+        [_("Leave Type"), str(leave_request.leave_type_id)],
+        [_("Requested Days"), _days(leave_request.requested_days)],
+        [_("Ends On"), leave_request.end_date.strftime("%d %b %Y")],
+        [_("Balance Now"), _days(now.total)],
+    ]
+    if result.balance.resets:
+        lines.append([_("Balance On End Date"), _days(result.balance.total)])
+    lines.append([_("Short By"), _days(result.shortfall)])
+    return {
+        "title": str(_("No Available Leave")),
+        "message": str(
+            _("Reset The Balance Now And Approve This Leave?")
+            if can_reset
+            else _("The Balance Does Not Cover This Leave.")
+        ),
+        "lines": [[str(a), str(b)] for a, b in lines],
+        "can_reset": can_reset,
+        "url": request.path,
+        "confirm": str(_("Reset Now & Approve")),
+        "cancel": str(_("Cancel")),
+    }
+
+
+def _reset_to_approve(request, available_leave, leave_request):
+    """
+    Reset the balance today so a request that doesn't fit can be approved from the fresh one. Rolled back, and
+    ``None`` returned, if it still would not fit. Otherwise returns the new check.
+    """
+    try:
+        with transaction.atomic():
+            reset_balance_now(
+                available_leave, gettext_noop("Leave reset early to approve a request")
+            )
+            result = forecast.check(
+                available_leave,
+                leave_request.end_date,
+                leave_request.requested_days,
+                exclude=leave_request,
+            )
+            if not result.ok:
+                raise ValueError("still short")
+            approver = request.user.employee_get
+            if approver:
+                LeaverequestComment.objects.create(
+                    request_id=leave_request,
+                    employee_id=approver,
+                    comment=_("Balance reset early to approve this request"),
+                )
+            return result
+    except ValueError:
+        available_leave.refresh_from_db()
+        return None
+
+
 @login_required
 @manager_can_enter("leave.change_leaverequest")
 def leave_request_approve(request, id, emp_id=None):
@@ -1069,6 +1223,13 @@ def leave_request_approve(request, id, emp_id=None):
         request, leave_request, "leave.change_leaverequest"
     ):
         return _leave_decision_denied(request)
+    if leave_request.status == "cancel_requested":
+        # Re-approving would deduct the days a second time.
+        return _cancellation_response(
+            request,
+            "error",
+            _("Decide on the pending cancellation request instead."),
+        )
     employee_id = leave_request.employee_id
     if not request.user.is_superuser:
         if employee_id == request.user.employee_get:
@@ -1105,27 +1266,70 @@ def leave_request_approve(request, id, emp_id=None):
             return response
         return HorillaRedirect(request)
 
-    total_available_leave = (
-        available_leave.available_days + available_leave.carryforward_days
-    )
     send_notification = False
     approved = False
     error_message = ""
     success_message = str(_("Leave request approved successfully.."))
+    shortage = None
     if leave_request.status != "approved":
-        if total_available_leave >= leave_request.requested_days:
-            if leave_request.requested_days > available_leave.carryforward_days:
-                leave = leave_request.requested_days - available_leave.carryforward_days
-                leave_request.approved_carryforward_days = (
-                    available_leave.carryforward_days
+        # Judged by the balance of the day the leave ends, after any reset before it.
+        balance_check = forecast.check(
+            available_leave,
+            leave_request.end_date,
+            leave_request.requested_days,
+            exclude=leave_request,
+        )
+        if (
+            not balance_check.ok
+            and request.method == "POST"
+            and request.POST.get("reset_now")
+            and balance_check.can_reset_now
+            and request.user.has_perm("leave.change_availableleave")
+        ):
+            balance_check = (
+                _reset_to_approve(request, available_leave, leave_request)
+                or balance_check
+            )
+        if (
+            balance_check.ok
+            and balance_check.ahead
+            and request.method == "GET"
+            and request.headers.get("HX-Request")
+            and not request.GET.get("confirm")
+        ):
+            # A forecasted leave brings the balance forward, so the approver sees the summary first.
+            if request.GET.get("summary"):
+                return render(
+                    request,
+                    "leave/leave_request/forecast_approve_summary.html",
+                    {
+                        "leave_request": leave_request,
+                        "report": _forecast_report(
+                            available_leave,
+                            leave_request.end_date,
+                            leave_request.requested_days,
+                            leave_request.pk,
+                        ),
+                        "approve_url": request.path,
+                    },
                 )
-                available_leave.carryforward_days = 0
-                available_leave.available_days = available_leave.available_days - leave
-                leave_request.approved_available_days = leave
-            else:
-                temp = available_leave.carryforward_days
-                available_leave.carryforward_days = temp - leave_request.requested_days
-                leave_request.approved_carryforward_days = leave_request.requested_days
+            response = HttpResponse("", status=200)
+            response["HX-Trigger"] = json.dumps(
+                {
+                    "leaveForecastSummary": {
+                        "title": str(_("Approve Forecasted Leave")),
+                        "url": request.path + "?summary=1",
+                    }
+                }
+            )
+            return response
+        if balance_check.ok:
+            charge_leave_request(
+                leave_request,
+                available_leave,
+                carryforward_first=True,
+                result=balance_check,
+            )
             leave_request.status = "approved"
             if not leave_request.multiple_approvals():
                 leave_request.set_approved_by(request.user.employee_get)
@@ -1202,17 +1406,23 @@ def leave_request_approve(request, id, emp_id=None):
                     )
                     mail_thread.start()
         else:
+            shortage = _leave_shortage(
+                request, leave_request, available_leave, balance_check
+            )
             error_message = str(
                 _(f"{employee_id} dont have enough leave days to approve the request..")
             )
-            messages.error(request, error_message)
+            if not request.headers.get("HX-Request"):
+                messages.error(request, error_message)
     else:
         error_message = str(_("Leave request already approved"))
         messages.error(request, error_message)
     if request.headers.get("HX-Request"):
         response = HttpResponse("", status=200)
         trigger_data = {"reloadLeaveRequestList": {"target": "body"}}
-        if approved:
+        if shortage:
+            trigger_data = {"leaveBalanceShort": shortage}
+        elif approved:
             trigger_data["horillaMessage"] = {
                 "level": "success",
                 "text": success_message,
@@ -1230,69 +1440,132 @@ def leave_request_approve(request, id, emp_id=None):
     return HorillaRedirect(request)
 
 
+def _posted_ids(request):
+    """
+    Ids posted either as repeated "ids" params or as one JSON list.
+    """
+    raw = request.POST.getlist("ids") or request.POST.getlist("request_ids")
+    if len(raw) == 1 and raw[0].strip().startswith("["):
+        try:
+            raw = json.loads(raw[0])
+        except ValueError:
+            raw = []
+    ids = []
+    for value in raw:
+        try:
+            ids.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return ids
+
+
 @login_required
 @manager_can_enter("leave.change_leaverequest")
 def leave_request_bulk_approve(request):
-    if request.method == "POST":
-        request_ids = request.POST.getlist("ids")
-        filtered_ids = []
-        for request_id in request_ids:
-            leave_request = LeaveRequest.objects.get(id=int(request_id))
-            # Exclude requests where the employee is the current user
-            if leave_request.employee_id != request.user.employee_get:
-                filtered_ids.append(request_id)
-        if request.user.is_superuser:
-            filtered_ids = request_ids
-        for request_id in filtered_ids:
-            try:
-                leave_request = (
-                    LeaveRequest.objects.get(id=int(request_id)) if request_id else None
-                )
-                if leave_request.status == "requested" and (
-                    leave_request.start_date >= datetime.today().date()
-                    or request.user.has_perm("leave.change_leaverequest")
-                ):
-                    leave_request_approve(request, leave_request.id)
-                else:
-                    if leave_request.status == "approved":
-                        messages.info(
-                            request,
-                            _("{} {} request already approved").format(
-                                leave_request.employee_id, leave_request.leave_type_id
-                            ),
-                        )
-                    elif leave_request.start_date < datetime.today().date():
-                        messages.warning(
-                            request,
-                            _("{} {} request date exceeded").format(
-                                leave_request.employee_id, leave_request.leave_type_id
-                            ),
-                        )
-                    else:
-                        messages.warning(
-                            request,
-                            _("{} {} can't approve.").format(
-                                leave_request.employee_id, leave_request.leave_type_id
-                            ),
-                        )
-            except (ValueError, OverflowError, LeaveRequest.DoesNotExist):
-                messages.error(request, _("Leave request not found"))
-                pass
-    return HorillaRedirect(request)
+    """
+    Approve a bulk of leave requests. Reports how many ended up approved
+    (X-Hlv-Bulk-Result); the browser shows them in a result dialog.
+    """
+    if request.method != "POST":
+        return HorillaRedirect(request)
+    request_ids = _posted_ids(request)
+    pending = []
+    for request_id in request_ids:
+        leave_request = LeaveRequest.objects.filter(id=request_id).first()
+        # A request may not be approved by its own employee (superusers may).
+        if leave_request is None or (
+            not request.user.is_superuser
+            and leave_request.employee_id == request.user.employee_get
+        ):
+            continue
+        if leave_request.status == "requested" and (
+            leave_request.start_date >= datetime.today().date()
+            or request.user.has_perm("leave.change_leaverequest")
+        ):
+            pending.append(leave_request.id)
+    for request_id in pending:
+        leave_request_approve(request, request_id)
+    done = LeaveRequest.objects.filter(id__in=pending, status="approved").count()
+    return with_bulk_result(
+        JsonResponse({"message": "Success"}), done, len(request_ids) - done
+    )
+
+
+def _reject_leave_request(request, leave_request, reason):
+    """
+    Reject one leave request: give the approved days back, record the reason as a
+    comment, notify and mail the employee. Returns False when it was already
+    rejected. Shared by the single and the bulk reject views.
+    """
+    if leave_request.status in ["rejected", "cancel_requested"]:
+        return False
+    employee_id = leave_request.employee_id
+    leave_type_id = leave_request.leave_type_id
+    available_leave = AvailableLeave.objects.get(
+        leave_type_id=leave_type_id, employee_id=employee_id
+    )
+    refund_leave_days(leave_request, available_leave)
+    leave_request.status = "rejected"
+    leave_request.leave_clashes_count = 0
+
+    if leave_request.multiple_approvals() and not request.user.is_superuser:
+        leave_request.reject_condition_step(request.user.employee_get)
+
+    leave_request.reject_reason = reason
+    leave_request.save()
+    available_leave.save()
+    comment = LeaverequestComment()
+    comment.request_id = leave_request
+    comment.employee_id = request.user.employee_get
+    comment.comment = leave_request.reject_reason
+    comment.save()
+
+    with contextlib.suppress(Exception):
+        notify.send(
+            request.user.employee_get,
+            recipient=leave_request.employee_id.employee_user_id,
+            verb=gettext_noop("Your leave request has been rejected."),
+            icon="people-circle",
+            redirect=reverse("user-request-view") + f"?id={leave_request.id}",
+        )
+
+    mail_thread = LeaveMailSendThread(request, leave_request, type="reject")
+    mail_thread.start()
+    return True
 
 
 @login_required
 @manager_can_enter("leave.change_leaverequest")
+@require_http_methods(["POST"])
 def leave_bulk_reject(request):
-    request_ids = request.POST.getlist("request_ids")
-
-    for request_id in request_ids:
-        leave_request = (
-            LeaveRequest.objects.get(id=int(request_id)) if request_id else None
+    """
+    Reject a bulk of leave requests with one reason. Reports how many were
+    rejected (X-Hlv-Bulk-Result); the browser shows them in a result dialog.
+    """
+    request_ids = _posted_ids(request)
+    reason = (request.POST.get("reason") or "").strip()
+    if not reason:
+        return with_bulk_result(
+            JsonResponse({"message": "A rejection reason is required."}, status=400),
+            0,
+            len(request_ids),
         )
-        leave_request_cancel(request, leave_request.id)
 
-    return HorillaRedirect(request)
+    done = 0
+    for request_id in request_ids:
+        leave_request = LeaveRequest.objects.filter(id=request_id).first()
+        if leave_request is None or not _may_act_on_leave_request(
+            request, leave_request, "leave.change_leaverequest"
+        ):
+            continue
+        try:
+            if _reject_leave_request(request, leave_request, reason):
+                done += 1
+        except (AvailableLeave.DoesNotExist, IndexError, AttributeError):
+            continue  # no leave balance / not an approver: counted as failed
+    return with_bulk_result(
+        JsonResponse({"message": "Success"}), done, len(request_ids) - done
+    )
 
 
 @login_required
@@ -1317,50 +1590,21 @@ def leave_request_cancel(request, id, emp_id=None):
         request, leave_request, "leave.change_leaverequest"
     ):
         return _leave_decision_denied(request)
+    if leave_request.status == "cancel_requested":
+        return _cancellation_response(
+            request,
+            "error",
+            _("Decide on the pending cancellation request instead."),
+        )
     form = RejectForm()
     if request.method == "POST":
         form = RejectForm(request.POST)
         if form.is_valid():
             employee_id = leave_request.employee_id
-            leave_type_id = leave_request.leave_type_id
-            available_leave = AvailableLeave.objects.get(
-                leave_type_id=leave_type_id, employee_id=employee_id
-            )
-            if leave_request.status != "rejected":
-                available_leave.available_days += leave_request.approved_available_days
-                available_leave.carryforward_days += (
-                    leave_request.approved_carryforward_days
-                )
-                leave_request.approved_available_days = 0
-                leave_request.approved_carryforward_days = 0
-                leave_request.status = "rejected"
-                leave_request.leave_clashes_count = 0
-
-                if leave_request.multiple_approvals() and not request.user.is_superuser:
-                    leave_request.reject_condition_step(request.user.employee_get)
-
-                leave_request.reject_reason = form.cleaned_data["reason"]
-                leave_request.save()
-                available_leave.save()
-                comment = LeaverequestComment()
-                comment.request_id = leave_request
-                comment.employee_id = request.user.employee_get
-                comment.comment = leave_request.reject_reason
-                comment.save()
-
+            if _reject_leave_request(
+                request, leave_request, form.cleaned_data["reason"]
+            ):
                 messages.success(request, _("Leave request rejected successfully.."))
-                with contextlib.suppress(Exception):
-                    notify.send(
-                        request.user.employee_get,
-                        recipient=leave_request.employee_id.employee_user_id,
-                        verb=gettext_noop("Your leave request has been rejected."),
-                        icon="people-circle",
-                        redirect=reverse("user-request-view")
-                        + f"?id={leave_request.id}",
-                    )
-
-                mail_thread = LeaveMailSendThread(request, leave_request, type="reject")
-                mail_thread.start()
             else:
                 messages.error(request, _("Leave request already rejected."))
 
@@ -1389,51 +1633,200 @@ def leave_request_cancel(request, id, emp_id=None):
 @hx_request_required
 def user_leave_cancel(request, id):
     """
-    function used to cancel approved leave request by employee.
+    function used by an employee to request cancellation of an approved leave.
+
+    The leave is not cancelled here: it moves from "approved" to
+    "cancel_requested" and stays in force until a manager approves the
+    cancellation (leave_cancellation_approve) or rejects it
+    (leave_cancellation_reject).
 
     Parameters:
     request (HttpRequest): The HTTP request object.
     id : leave request id
 
     Returns:
-    GET :  it returns to the default my leave request view template.
-
+    GET : the cancellation reason form.
+    POST : redirects to the default my leave request view template.
     """
     leave_request = LeaveRequest.objects.filter(id=id).first()
     if not leave_request:
         return HttpResponse()
     employee_id = leave_request.employee_id
-    if employee_id.employee_user_id.id == request.user.id:
-        current_date = date.today()
-        if (
-            leave_request.status == "approved"
-            and leave_request.end_date >= current_date
-        ):
-            form = RejectForm()
-            if request.method == "POST":
-                form = RejectForm(request.POST)
-                if form.is_valid():
-                    leave_request.reject_reason = form.cleaned_data["reason"]
-                    leave_request.status = "cancelled"
-                    leave_request.save()
-                    messages.success(
-                        request, _("Leave request cancelled successfully..")
-                    )
-
-                    mail_thread = LeaveMailSendThread(
-                        request, leave_request, type="cancel"
-                    )
-                    mail_thread.start()
-                    return HorillaRedirect(request)
-            return render(
-                request,
-                "leave/leave_request/user_cancel_form.html",
-                {"form": form, "id": id},
-            )
-        messages.error(request, _("You can't cancel this leave request."))
+    if not (
+        request.user.is_superuser or employee_id.employee_user_id_id == request.user.id
+    ):
+        messages.error(request, _("You don't have the permission."))
         return HorillaRedirect(request)
-    messages.error(request, _("You don't have the permission."))
+    if (
+        leave_request.status != "approved"
+        or leave_request.end_date < date.today()
+        or leave_request.cancellation_requested
+    ):
+        if leave_request.status == "cancel_requested":
+            messages.error(
+                request, _("A cancellation request is already pending for this leave.")
+            )
+        elif leave_request.cancellation_requested:
+            messages.error(
+                request,
+                _("A cancellation has already been requested for this leave."),
+            )
+        else:
+            messages.error(request, _("You can't cancel this leave request."))
+        return HorillaRedirect(request)
+    form = RejectForm(request.POST or None)
+    form.fields["reason"].widget.attrs["placeholder"] = _("Reason for Cancellation")
+    if request.method == "POST":
+        if form.is_valid():
+            leave_request, error = request_leave_cancellation(
+                id, form.cleaned_data["reason"], request.user.employee_get
+            )
+            if error:
+                messages.error(request, error)
+                return HorillaRedirect(request)
+            messages.success(request, _("Leave cancellation requested successfully.."))
+            approver = employee_id.get_reporting_manager()
+            with contextlib.suppress(Exception):
+                notify.send(
+                    request.user.employee_get,
+                    recipient=approver.employee_user_id,
+                    verb=gettext_noop(
+                        "%(employee)s has requested to cancel an approved leave."
+                    ),
+                    verb_params={"employee": str(employee_id)},
+                    icon="people-circle",
+                    redirect=reverse("request-view") + f"?id={leave_request.id}",
+                )
+            mail_thread = LeaveMailSendThread(request, leave_request, type="cancel")
+            mail_thread.start()
+            return HorillaRedirect(request)
+    return render(
+        request,
+        "leave/leave_request/user_cancel_form.html",
+        {"form": form, "id": id},
+    )
+
+
+def _cancellation_response(request, level, text):
+    """Reload the leave lists and flash the outcome, as the approve view does."""
+    if level == "success":
+        messages.success(request, text)
+    else:
+        messages.error(request, text)
+    if request.headers.get("HX-Request"):
+        response = HttpResponse("", status=200)
+        response["HX-Trigger"] = json.dumps(
+            {
+                "reloadLeaveRequestList": {"target": "body"},
+                "horillaMessage": {"level": level, "text": str(text)},
+            }
+        )
+        return response
     return HorillaRedirect(request)
+
+
+def _cancellation_decision_denied(request, leave_request):
+    """The response refusing this user a cancellation decision, or None."""
+    if leave_request is None:
+        return _cancellation_response(
+            request, "error", _("No leave request found matching the query.")
+        )
+    if not _may_act_on_leave_request(
+        request, leave_request, "leave.change_leaverequest"
+    ):
+        return _leave_decision_denied(request)
+    if (
+        not request.user.is_superuser
+        and leave_request.employee_id == request.user.employee_get
+    ):
+        return _cancellation_response(
+            request,
+            "error",
+            _("You cannot decide on the cancellation of your own leave request."),
+        )
+    return None
+
+
+def _decide_cancellation(request, id, approve, reason=""):
+    """
+    Shared body of the cancellation approve/reject views: permission and
+    transition checks, then the decision under a row lock.
+    """
+    leave_request = LeaveRequest.objects.filter(id=id).first()
+    denied = _cancellation_decision_denied(request, leave_request)
+    if denied:
+        return denied
+    leave_request, error = decide_leave_cancellation(
+        id, approve, request.user.employee_get, reason
+    )
+    if error:
+        return _cancellation_response(request, "error", error)
+    employee_id = leave_request.employee_id
+
+    with contextlib.suppress(Exception):
+        notify.send(
+            request.user.employee_get,
+            recipient=employee_id.employee_user_id,
+            verb=(
+                gettext_noop("Your leave cancellation request has been approved.")
+                if approve
+                else gettext_noop("Your leave cancellation request has been rejected.")
+            ),
+            icon="people-circle",
+            redirect=reverse("user-request-view") + f"?id={leave_request.id}",
+        )
+    mail_thread = LeaveMailSendThread(
+        request, leave_request, type="cancel_approve" if approve else "cancel_reject"
+    )
+    mail_thread.start()
+    return _cancellation_response(
+        request,
+        "success",
+        (
+            _("Leave cancellation approved successfully..")
+            if approve
+            else _("Leave cancellation rejected successfully..")
+        ),
+    )
+
+
+@login_required
+@hx_request_required
+@manager_can_enter("leave.change_leaverequest")
+@require_http_methods(["POST"])
+def leave_cancellation_approve(request, id):
+    """Approve a pending cancellation: the leave becomes cancelled, days are given back."""
+    return _decide_cancellation(request, id, approve=True)
+
+
+@login_required
+@hx_request_required
+@manager_can_enter("leave.change_leaverequest")
+@require_http_methods(["GET", "POST"])
+def leave_cancellation_reject(request, id):
+    """
+    Reject a pending cancellation: the leave goes back to approved.
+
+    GET : the rejection reason form.
+    POST : record the reason and reject the cancellation.
+    """
+    form = RejectForm(request.POST or None)
+    # The modal title carries the visible label; this keeps an accessible name on the textarea.
+    form.fields["reason"].widget.attrs["aria-label"] = form.fields["reason"].label
+    if request.method == "POST" and form.is_valid():
+        return _decide_cancellation(
+            request, id, approve=False, reason=form.cleaned_data["reason"]
+        )
+    denied = _cancellation_decision_denied(
+        request, LeaveRequest.objects.filter(id=id).first()
+    )
+    if denied:
+        return denied
+    return render(
+        request,
+        "leave/leave_request/cancellation_reject_form.html",
+        {"form": form, "id": id},
+    )
 
 
 @login_required
@@ -1508,6 +1901,8 @@ def leave_assign_one(request, obj_id):
             )
 
         employee_ids = list(map(int, request.POST.getlist("employee_id")))
+        if not employees_in_scope(request, employee_ids, "leave.add_availableleave"):
+            return handle_no_permission(request)
 
         existing_leaves_set = set(
             AvailableLeave.objects.filter(
@@ -1515,11 +1910,6 @@ def leave_assign_one(request, obj_id):
             ).values_list("employee_id", flat=True)
         )
 
-        expiry_date = (
-            leave_type.carryforward_expire_date
-            if leave_type.carryforward_expire_date
-            else None
-        )
         new_employee_ids = list(set(employee_ids) - existing_leaves_set)
         new_employees_qs = Employee.objects.filter(id__in=new_employee_ids)
 
@@ -1556,10 +1946,7 @@ def leave_assign_one(request, obj_id):
                             assigned_date=leave.assigned_date, available_leave=leave
                         )
 
-                if leave_type.carryforward_type == "carryforward expire":
-                    if not expiry_date:
-                        expiry_date = leave.assigned_date
-                    leave.expired_date = expiry_date
+                leave.expired_date = leave_type.initial_expiry_date(leave.assigned_date)
 
                 leave.total_leave_days = max(
                     leave.available_days + leave.carryforward_days, 0
@@ -1757,6 +2144,10 @@ def leave_assign(request):
     if request.method == "POST":
         leave_type_ids = request.POST.getlist("leave_type_id")
         employee_ids = request.POST.getlist("employee_id")
+        # manager_can_enter admits any manager of anybody; the employees named
+        # here must be the caller's own reports unless they hold the permission.
+        if not employees_in_scope(request, employee_ids, "leave.add_availableleave"):
+            return handle_no_permission(request)
 
         if leave_type_ids and employee_ids:
             leave_types = LeaveType.objects.filter(id__in=leave_type_ids)
@@ -1947,18 +2338,12 @@ def assign_leave_type_excel(_request):
         HttpResponse: An HTTP response containing an empty Excel template with predefined columns.
     """
     try:
-        columns = [
-            "Badge ID",
-            "Leave Type",
-            "Available Days",
-            "Carry Forward Days",
-        ]
-        data_frame = pd.DataFrame(columns=columns)
+        data_frame = import_template_frame("assign_leave")
         response = HttpResponse(content_type="application/ms-excel")
         response["Content-Disposition"] = (
             'attachment; filename="assign_leave_type_excel.xlsx"'
         )
-        data_frame.to_excel(response, index=False)
+        write_import_xlsx(data_frame, response)
         return response
     except Exception as exception:
         return HttpResponse(exception)
@@ -1973,120 +2358,481 @@ def assign_leave_type_import(request):
     It processes the data, checks for errors, and either assigns leave types to employees
     or generates an error report in the form of an Excel file.
     """
+    template_columns = [
+        "Employee Badge ID",
+        "Leave Type",
+        "Available Days",
+        "Carryforward Days",
+        "Total Leave Days",
+        "Assigned Date",
+    ]
     error_data = {
-        "Employee Badge ID": [],
-        "Leave Type": [],
+        **{column: [] for column in template_columns},
         "Badge ID Error": [],
         "Leave Type Error": [],
-        "Available Days": [],
-        "Carry Forward Days": [],
+        "Assigned Error": [],
+        "Available Days Error": [],
+        "Carryforward Days Error": [],
+        "Total Leave Days Error": [],
         "Assigned Date Error": [],
         "Other Errors": [],
     }
 
-    if request.method == "POST":
-        file = request.FILES["assign_leave_type_import"]
-        data_frame = pd.read_excel(file)
-        assign_leave_dicts = data_frame.to_dict("records")
+    def is_blank(value):
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return not value.strip()
+        return bool(pd.isna(value))
 
-        # Pre-fetch all employees and leave types
+    def parse_days(row, column, default):
+        """Return (days, error). Blank falls back to `default`."""
+        value = row.get(column)
+        if is_blank(value):
+            return default, None
+        try:
+            days = float(value)
+        except (TypeError, ValueError):
+            return None, _("Must be a number.")
+        if math.isnan(days) or math.isinf(days) or days < 0:
+            return None, _("Must be a non-negative number.")
+        return days, None
+
+    def popup(created, errors, path_info=None):
+        return HttpResponse(
+            render_to_string(
+                "import_popup.html",
+                {
+                    "created_count": created,
+                    "error_count": errors,
+                    "model": _("Leave Balances"),
+                    "path_info": path_info,
+                },
+            )
+        )
+
+    if request.method == "POST":
+        file = request.FILES.get("assign_leave_type_import")
+        if not file:
+            messages.error(request, _("Please choose a file to import."))
+            return popup(0, 0)
+
+        error_list = []
+        assign_leave_dicts = []
+        try:
+            data_frame = pd.read_excel(file, dtype=object)
+        except Exception:
+            data_frame = None
+            error_list.append(
+                {
+                    "Other Errors": _(
+                        "The file could not be read. Please upload a valid .xlsx file."
+                    )
+                }
+            )
+        if data_frame is not None:
+            data_frame.columns = [str(c).strip() for c in data_frame.columns]
+            missing = [
+                c
+                for c in ("Employee Badge ID", "Leave Type")
+                if c not in data_frame.columns
+            ]
+            if missing:
+                error_list.append(
+                    {
+                        "Other Errors": _(
+                            "Missing required column(s): {}. Please use the template."
+                        ).format(", ".join(missing))
+                    }
+                )
+            else:
+                assign_leave_dicts = data_frame.dropna(how="all").to_dict("records")
+
+        # Only employees the user may assign leave to; anyone else reads as
+        # "does not exist" rather than confirming the badge is real.
         employees = {
-            emp.badge_id.lower(): emp for emp in Employee.objects.all() if emp.badge_id
+            emp.badge_id.strip().lower(): emp
+            for emp in filtersubordinatesemployeemodel(
+                request, Employee.objects.all(), "leave.add_availableleave"
+            )
+            if emp.badge_id
         }
-        leave_types = {lt.name.lower(): lt for lt in LeaveType.objects.all()}
+        leave_types = {lt.name.strip().lower(): lt for lt in LeaveType.objects.all()}
         existing = {
-            (al.leave_type_id.id, al.employee_id.id): al
+            (al.leave_type_id_id, al.employee_id_id)
             for al in AvailableLeave.objects.all()
         }
 
-        assign_leave_list, error_list = [], []
+        assign_leave_list = []
+        seen = set()
 
         for row in assign_leave_dicts:
-            badge_id = str(row.get("Employee Badge ID", "")).strip().lower()
-            leave_type_name = str(row.get("Leave Type", "")).strip().lower()
+            badge_raw = row.get("Employee Badge ID")
+            type_raw = row.get("Leave Type")
+            badge_id = "" if is_blank(badge_raw) else str(badge_raw).strip().lower()
+            type_name = "" if is_blank(type_raw) else str(type_raw).strip().lower()
             employee = employees.get(badge_id)
-            leave_type = leave_types.get(leave_type_name)
+            leave_type = leave_types.get(type_name)
+            errors = {}
 
-            if not employee:
-                row["Badge ID Error"] = _("This badge id does not exist.")
-                error_list.append(row)
-                continue
-            if not leave_type:
-                row["Leave Type Error"] = _("This leave type does not exist.")
-                error_list.append(row)
-                continue
+            if not badge_id:
+                errors["Badge ID Error"] = _("Employee Badge ID is required.")
+            elif not employee:
+                errors["Badge ID Error"] = _("This Badge ID does not exist.")
+            if not type_name:
+                errors["Leave Type Error"] = _("Leave Type is required.")
+            elif not leave_type:
+                errors["Leave Type Error"] = _("This leave type does not exist.")
 
-            if (leave_type.id, employee.id) in existing:
-                row["Assigned Error"] = _(
-                    "Leave type has already been assigned to the employee."
-                )
-                error_list.append(row)
-                continue
+            if employee and leave_type:
+                key = (leave_type.id, employee.id)
+                if key in existing:
+                    errors["Assigned Error"] = _(
+                        "Leave type has already been assigned to the employee."
+                    )
+                elif key in seen:
+                    errors["Assigned Error"] = _(
+                        "Duplicate row: this employee and leave type appear more than once in the file."
+                    )
 
-            # Extract optional fields # 779
-            available_days = row.get("Available Days")
-            carryforward_days = row.get("Carryforward Days")
-            total_leave_days = row.get("Total Leave Days")
-            assigned_date_raw = row.get("Assigned Date")
-
-            # Apply defaults when missing
-            if pd.isna(available_days) or available_days == "":
-                available_days = leave_type.total_days
-            if pd.isna(carryforward_days) or carryforward_days == "":
-                carryforward_days = 0
-            if pd.isna(total_leave_days) or total_leave_days == "":
-                total_leave_days = available_days + carryforward_days
-
-            assigned_date = parse_excel_date(assigned_date_raw) or (
-                timezone.now().date()
-                if isinstance(assigned_date_raw, float)
-                and math.isnan(assigned_date_raw)
-                else None
+            available_days, err = parse_days(
+                row, "Available Days", leave_type.total_days if leave_type else 0
             )
-            if not assigned_date:
-                row["Other Errors"] = _(
-                    "Invalid date format. Please use YYYY-MM-DD or a supported format."
+            if err:
+                errors["Available Days Error"] = err
+            carryforward_days, err = parse_days(row, "Carryforward Days", 0)
+            if err:
+                errors["Carryforward Days Error"] = err
+            if available_days is not None and carryforward_days is not None:
+                total_leave_days, err = parse_days(
+                    row, "Total Leave Days", available_days + carryforward_days
                 )
+            else:
+                total_leave_days, err = parse_days(row, "Total Leave Days", 0)
+            if err:
+                errors["Total Leave Days Error"] = err
+
+            assigned_date_raw = row.get("Assigned Date")
+            assigned_date = None
+            if is_blank(assigned_date_raw):
+                assigned_date = timezone.now().date()
+            else:
+                assigned_date = parse_excel_date(assigned_date_raw)
+                if not assigned_date:
+                    errors["Assigned Date Error"] = _(
+                        "Invalid date format. Please use YYYY-MM-DD or a supported format."
+                    )
+
+            if errors:
+                row.update(errors)
                 error_list.append(row)
                 continue
 
+            seen.add((leave_type.id, employee.id))
             available_leave = AvailableLeave(
                 leave_type_id=leave_type,
                 employee_id=employee,
-                available_days=float(available_days),
-                carryforward_days=float(carryforward_days),
-                total_leave_days=float(total_leave_days),
+                available_days=available_days,
+                carryforward_days=carryforward_days,
+                total_leave_days=total_leave_days,
                 assigned_date=assigned_date,
             )
             if carryforward_days:
-                available_leave.expired_date = leave_type.carryforward_expire_date
+                available_leave.expired_date = leave_type.initial_expiry_date(
+                    assigned_date
+                )
                 try:
                     available_leave.reset_date = leave_type.leave_type_next_reset_date()
                 except Exception:
                     pass
-
             assign_leave_list.append(available_leave)
 
-        # Bulk create available leaves
         if assign_leave_list:
             AvailableLeave.objects.bulk_create(assign_leave_list)
 
-        # Generate error report if there are errors
         path_info = None
         if error_list:
             path_info = generate_error_report(
                 error_list, error_data, "AssignLeaveError.xlsx"
             )
-
-        context = {
-            "created_count": len(assign_leave_dicts) - len(error_list),
-            "error_count": len(error_list),
-            "model": _("Leave Balances"),
-            "path_info": path_info,
-        }
-        html = render_to_string("import_popup.html", context)
-        return HttpResponse(html)
+        return popup(len(assign_leave_list), len(error_list), path_info)
     return HttpResponse("")
+
+
+@login_required
+@manager_can_enter("leave.add_leaverequest")
+def leave_request_excel(_request):
+    """
+    Generate an example Excel template for importing leave requests.
+    """
+    try:
+        data_frame = import_template_frame("leave_request")
+        response = HttpResponse(content_type="application/ms-excel")
+        response["Content-Disposition"] = (
+            'attachment; filename="leave_request_excel.xlsx"'
+        )
+        write_import_xlsx(data_frame, response)
+        return response
+    except Exception as exception:
+        return HttpResponse(exception)
+
+
+@login_required
+@hx_request_required
+@manager_can_enter("leave.add_leaverequest")
+def leave_request_import(request):
+    """
+    Import leave requests from an uploaded Excel/CSV file.
+
+    Every row goes through LeaveRequestCreationForm, so it is held to the same
+    rules as a request raised from the form (assigned leave type, balance,
+    overlap, restricted days, ...). Valid rows are created; invalid rows are
+    returned in an error workbook with the reason beside each. Mail and
+    notifications are not sent for imported rows.
+    """
+    template_columns = [
+        "Badge ID",
+        "Leave Type",
+        "Start Date",
+        "Start Date Breakdown",
+        "End Date",
+        "End Date Breakdown",
+        "Description",
+    ]
+    error_data = {
+        **{column: [] for column in template_columns},
+        "Badge ID Error": [],
+        "Leave Type Error": [],
+        "Start Date Error": [],
+        "Start Date Breakdown Error": [],
+        "End Date Error": [],
+        "End Date Breakdown Error": [],
+        "Description Error": [],
+        "Requested Days Error": [],
+        "Leave Balance Error": [],
+        "Overlapping Leave Error": [],
+        "Past Date Error": [],
+        "Restricted Days Error": [],
+        "Attachment Error": [],
+        "Other Errors": [],
+    }
+    breakdowns = {
+        "full day": "full_day",
+        "full_day": "full_day",
+        "first half": "first_half",
+        "first_half": "first_half",
+        "second half": "second_half",
+        "second_half": "second_half",
+    }
+    # form field -> error column
+    error_columns = {
+        "employee_id": "Badge ID Error",
+        "leave_type_id": "Leave Type Error",
+        "start_date": "Start Date Error",
+        "start_date_breakdown": "Start Date Breakdown Error",
+        "end_date": "End Date Error",
+        "end_date_breakdown": "End Date Breakdown Error",
+        "description": "Description Error",
+    }
+
+    # Rule failures raised by the model's clean(), which come back as plain
+    # messages rather than per-field errors -- bucketed by what they are about
+    # so the error sheet says which rule a row broke.
+    message_columns = (
+        ("sufficient leave balance", "Leave Balance Error"),
+        ("is zero", "Requested Days Error"),
+        ("already has a leave request", "Overlapping Leave Error"),
+        ("past dates", "Past Date Error"),
+        ("restricted", "Restricted Days Error"),
+        ("attachment", "Attachment Error"),
+        ("end date should not be less", "End Date Error"),
+        ("breakdown", "End Date Breakdown Error"),
+    )
+
+    def error_column(field, message):
+        if field in error_columns:
+            return error_columns[field]
+        if field == "attachment":
+            return "Attachment Error"
+        lowered = str(message).lower()
+        for needle, column in message_columns:
+            if needle in lowered:
+                return column
+        return "Other Errors"
+
+    def is_blank(value):
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return not value.strip()
+        return bool(pd.isna(value))
+
+    def text(value):
+        return "" if is_blank(value) else str(value).strip()
+
+    def to_date(value):
+        parsed = parse_excel_date(value)
+        if isinstance(parsed, datetime):
+            return parsed.date()
+        return parsed
+
+    def popup(created, errors, path_info=None):
+        return HttpResponse(
+            render_to_string(
+                "import_popup.html",
+                {
+                    "created_count": created,
+                    "error_count": errors,
+                    "model": _("Leave Requests"),
+                    "path_info": path_info,
+                },
+            )
+        )
+
+    if request.method != "POST":
+        return HttpResponse("")
+
+    file = request.FILES.get("leave_request_import")
+    if not file:
+        messages.error(request, _("Please choose a file to import."))
+        return popup(0, 0)
+
+    error_list = []
+    rows = []
+    try:
+        if file.name.lower().endswith(".csv"):
+            data_frame = pd.read_csv(file, dtype=object)
+        else:
+            data_frame = pd.read_excel(file, dtype=object)
+    except Exception:
+        data_frame = None
+        error_list.append(
+            {
+                "Other Errors": _(
+                    "The file could not be read. Please upload a valid .xlsx or .csv file."
+                )
+            }
+        )
+    if data_frame is not None:
+        data_frame.columns = [str(c).strip() for c in data_frame.columns]
+        missing = [
+            c
+            for c in ("Badge ID", "Leave Type", "Start Date", "End Date")
+            if c not in data_frame.columns
+        ]
+        if missing:
+            error_list.append(
+                {
+                    "Other Errors": _(
+                        "Missing required column(s): {}. Please use the template."
+                    ).format(", ".join(missing))
+                }
+            )
+        else:
+            rows = data_frame.dropna(how="all").to_dict("records")
+
+    # Only employees the user may raise leave for; anyone else reads as
+    # "does not exist" rather than confirming the badge is real.
+    employees = {
+        emp.badge_id.strip().lower(): emp
+        for emp in filtersubordinatesemployeemodel(
+            request, Employee.objects.all(), "leave.add_leaverequest"
+        )
+        if emp.badge_id
+    }
+    leave_types = {lt.name.strip().lower(): lt for lt in LeaveType.objects.all()}
+
+    created = 0
+    for row in rows:
+        badge = text(row.get("Badge ID")).lower()
+        type_name = text(row.get("Leave Type")).lower()
+        employee = employees.get(badge)
+        leave_type = leave_types.get(type_name)
+        errors = {}
+
+        if not badge:
+            errors["Badge ID Error"] = _("Badge ID is required.")
+        elif not employee:
+            errors["Badge ID Error"] = _("This Badge ID does not exist.")
+        if not type_name:
+            errors["Leave Type Error"] = _("Leave Type is required.")
+        elif not leave_type:
+            errors["Leave Type Error"] = _("This leave type does not exist.")
+
+        start_date = to_date(row.get("Start Date"))
+        if not start_date:
+            errors["Start Date Error"] = _(
+                "A valid start date is required (YYYY-MM-DD)."
+            )
+        # A blank end date means a single-day request.
+        end_date = (
+            start_date
+            if is_blank(row.get("End Date"))
+            else to_date(row.get("End Date"))
+        )
+        if not end_date:
+            errors["End Date Error"] = _("Invalid date format. Please use YYYY-MM-DD.")
+
+        breakdown_values = {}
+        for column, key in (
+            ("Start Date Breakdown", "start_date_breakdown"),
+            ("End Date Breakdown", "end_date_breakdown"),
+        ):
+            raw = text(row.get(column)).lower()
+            if not raw:
+                breakdown_values[key] = "full_day"
+            elif raw in breakdowns:
+                breakdown_values[key] = breakdowns[raw]
+            else:
+                errors[f"{column} Error"] = _(
+                    "Must be Full Day, First Half or Second Half."
+                )
+
+        description = text(row.get("Description"))
+        if not description:
+            errors["Description Error"] = _("Description is required.")
+
+        if not errors:
+            form = LeaveRequestCreationForm(
+                {
+                    "employee_id": employee.pk,
+                    "leave_type_id": leave_type.pk,
+                    "start_date": start_date.isoformat(),
+                    "end_date": end_date.isoformat(),
+                    "description": description,
+                    **breakdown_values,
+                }
+            )
+            if form.is_valid():
+                try:
+                    with transaction.atomic():
+                        leave_request = form.save(commit=False)
+                        leave_request.created_by = request.user.employee_get
+                        leave_request.save()
+                        if leave_type.require_approval == "no":
+                            leave_request.no_approval()
+                            leave_request.save()
+                    created += 1
+                    continue
+                except Exception as exception:
+                    errors["Other Errors"] = str(exception)
+            else:
+                for field, field_errors in form.errors.items():
+                    message = " ".join(field_errors)
+                    column = error_column(field, message)
+                    errors[column] = (
+                        f"{errors[column]} {message}" if column in errors else message
+                    )
+
+        row.update(errors)
+        error_list.append(row)
+
+    path_info = None
+    if error_list:
+        path_info = generate_error_report(
+            error_list, error_data, "LeaveRequestError.xlsx"
+        )
+    return popup(created, len(error_list), path_info)
 
 
 @login_required
@@ -2117,10 +2863,15 @@ def assigned_leaves_export(request):
 @login_required
 @hx_request_required
 def get_job_positions(request):
-    department_id = request.GET.get("department")
+    department_ids = [d for d in request.GET.getlist("department") if d]
     form = RestrictLeaveForm()
-    form.fields["job_position"].queryset = JobPosition.objects.filter(
-        department_id=department_id
+    queryset = JobPosition.objects.exclude(department_id__in=department_ids)
+    form.fields["job_position"].queryset = queryset
+    # Keep earlier picks that are still allowed; drop those belonging to
+    # the newly chosen departments.
+    selected = [p for p in request.GET.getlist("job_position") if p]
+    form.initial["job_position"] = list(
+        queryset.filter(pk__in=selected).values_list("pk", flat=True)
     )
 
     return render(request, "leave/job_position_field.html", {"form": form})
@@ -2391,37 +3142,14 @@ def user_leave_request(request, id):
         available_total_leave = (
             available_leave.available_days + available_leave.carryforward_days
         )
-        requested_days = calculate_requested_days(
-            start_date, end_date, start_date_breakdown, end_date_breakdown
+        requested_days = effective_requested_days(
+            employee,
+            start_date,
+            end_date,
+            leave_type,
+            start_date_breakdown,
+            end_date_breakdown,
         )
-        requested_dates = leave_requested_dates(start_date, end_date)
-        requested_dates = [date.date() for date in requested_dates]
-        holidays = Holidays.objects.filter(Q(is_specific=False) | Q(employees=employee))
-        holiday_dates = holiday_dates_list(holidays)
-        company_leaves = CompanyLeaves.objects.all()
-        company_leave_dates = company_leave_dates_list(company_leaves, start_date)
-        if (
-            leave_type.exclude_company_leave == "yes"
-            and leave_type.exclude_holiday == "yes"
-        ):
-            total_leaves = list(set(holiday_dates + company_leave_dates))
-            total_leave_count = sum(
-                requested_date in total_leaves for requested_date in requested_dates
-            )
-            requested_days = requested_days - total_leave_count
-        else:
-            holiday_count = 0
-            if leave_type.exclude_holiday == "yes":
-                for requested_date in requested_dates:
-                    if requested_date in holiday_dates:
-                        holiday_count += 1
-                requested_days = requested_days - holiday_count
-            if leave_type.exclude_company_leave == "yes":
-                company_leave_count = sum(
-                    requested_date in company_leave_dates
-                    for requested_date in requested_dates
-                )
-                requested_days = requested_days - company_leave_count
 
         if form.is_valid():
             leave_request = form.save(commit=False)
@@ -2435,23 +3163,7 @@ def user_leave_request(request, id):
                 available_leave = AvailableLeave.objects.get(
                     leave_type_id=leave_type_id, employee_id=employee_id
                 )
-                if leave_request.requested_days > available_leave.available_days:
-                    leave = (
-                        leave_request.requested_days - available_leave.available_days
-                    )
-                    leave_request.approved_available_days = (
-                        available_leave.available_days
-                    )
-                    available_leave.available_days = 0
-                    available_leave.carryforward_days = (
-                        available_leave.carryforward_days - leave
-                    )
-                    leave_request.approved_carryforward_days = leave
-                else:
-                    available_leave.available_days = (
-                        available_leave.available_days - leave_request.requested_days
-                    )
-                    leave_request.approved_available_days = leave_request.requested_days
+                charge_leave_request(leave_request, available_leave)
                 leave_request.status = "approved"
                 available_leave.save()
             if save:
@@ -2563,41 +3275,14 @@ def user_request_update(request, id):
                         available_leave.available_days
                         + available_leave.carryforward_days
                     )
-                    requested_days = calculate_requested_days(
-                        start_date, end_date, start_date_breakdown, end_date_breakdown
+                    requested_days = effective_requested_days(
+                        employee,
+                        start_date,
+                        end_date,
+                        leave_type,
+                        start_date_breakdown,
+                        end_date_breakdown,
                     )
-                    requested_dates = leave_requested_dates(start_date, end_date)
-                    holidays = Holidays.objects.filter(
-                        Q(is_specific=False) | Q(employees=employee)
-                    )
-                    holiday_dates = holiday_dates_list(holidays)
-                    company_leaves = CompanyLeaves.objects.all()
-                    company_leave_dates = company_leave_dates_list(
-                        company_leaves, start_date
-                    )
-                    if (
-                        leave_type.exclude_company_leave == "yes"
-                        and leave_type.exclude_holiday == "yes"
-                    ):
-                        total_leaves = list(set(holiday_dates + company_leave_dates))
-                        total_leave_count = sum(
-                            requested_date in total_leaves
-                            for requested_date in requested_dates
-                        )
-                        requested_days = requested_days - total_leave_count
-                    else:
-                        holiday_count = 0
-                        if leave_type.exclude_holiday == "yes":
-                            for requested_date in requested_dates:
-                                if requested_date in holiday_dates:
-                                    holiday_count += 1
-                            requested_days = requested_days - holiday_count
-                        if leave_type.exclude_company_leave == "yes":
-                            company_leave_count = sum(
-                                requested_date in company_leave_dates
-                                for requested_date in requested_dates
-                            )
-                            requested_days = requested_days - company_leave_count
                     if requested_days <= available_total_leave:
                         leave_request.save()
                         messages.success(
@@ -2883,6 +3568,20 @@ def can_view_leave_request(request, leave_request):
     )
 
 
+def can_view_employee_leave(request, employee):
+    """Whether the requester may see this employee's leave tab.
+
+    The same rule `can_view_leave_request` applies to a single request: the
+    employee themselves, anyone holding the model permission, or a manager of
+    *this* employee.
+    """
+    user = request.user
+    if user.has_perm("leave.view_leaverequest"):
+        return True
+    viewer = getattr(user, "employee_get", None)
+    return bool(viewer) and (viewer == employee or check_manager(viewer, employee))
+
+
 @login_required
 @hx_request_required
 def user_request_one(request, id):
@@ -2933,7 +3632,7 @@ def employee_leave(request):
     Returns:
     GET : return Json response of employee
     """
-    leaves = LeaveRequest.employees_on_leave_today(status="approved")
+    leaves = LeaveRequest.employees_on_leave_today(status=LEAVE_IN_EFFECT_STATUSES)
     requests_ids = list(leaves.values_list("id", flat=True))
     today_holidays = Holidays.today_holidays().filter(is_specific=False)
     return render(
@@ -2992,7 +3691,7 @@ def dashboard(request):
     today = date.today()
     requested = LeaveRequest.objects.filter(start_date__gte=today, status="requested")
     approved = LeaveRequest.objects.filter(
-        status="approved", start_date__month=today.month
+        status__in=["approved", "cancel_requested"], start_date__month=today.month
     )
     rejected = LeaveRequest.objects.filter(
         status="rejected", start_date__month=today.month
@@ -3013,44 +3712,6 @@ def dashboard(request):
         ).strftime("%Y-%m-%d"),
     }
     return render(request, "leave/dashboard.html", context)
-
-
-@login_required
-def employee_dashboard(request):
-    """
-    function used to view Employee dashboard in the leave module.
-
-    Parameters:
-    request (HttpRequest): The HTTP request object.
-
-    Returns:
-    GET : return Employee dasboard template.
-    """
-    today = date.today()
-    # Use reverse OneToOne — Employee.objects is company-filtered and would
-    # raise DoesNotExist when the selected company is not the user's work company.
-    user = request.user.employee_get
-    leave_requests = LeaveRequest.objects.filter(employee_id=user)
-    requested = leave_requests.filter(status="requested")
-    approved = leave_requests.filter(status="approved")
-    rejected = leave_requests.filter(status="rejected")
-
-    holidays = Holidays.objects.filter(
-        Q(is_specific=False) | Q(employees=user), start_date__gte=today
-    )
-    next_holiday = (
-        holidays.order_by("start_date").first() if holidays.exists() else None
-    )
-
-    context = {
-        "leave_requests": leave_requests,
-        "requested": requested,
-        "approved": approved,
-        "rejected": rejected,
-        "next_holiday": next_holiday,
-        "dashboard": "dashboard",
-    }
-    return render(request, "leave/employee_dashboard.html", context)
 
 
 @login_required
@@ -3143,7 +3804,7 @@ def employee_leave_chart(request):
         day = datetime.strptime(day, "%Y-%m")
 
     leave_requests = LeaveRequest.objects.filter(
-        employee_id__is_active=True, status="approved"
+        employee_id__is_active=True, status__in=["approved", "cancel_requested"]
     )
     leave_requests = leave_requests.filter(
         start_date__month=day.month, start_date__year=day.year
@@ -3211,17 +3872,34 @@ def department_leave_chart(request):
     ):
         return JsonResponse({"no_permission": True})
 
-    day = date.today()
-    if request.GET.get("date"):
-        day = request.GET.get("date")
-        day = datetime.strptime(day, "%Y-%m")
+    from_param = request.GET.get("from_date")
+    to_param = request.GET.get("to_date")
+    leave_request = LeaveRequest.objects.filter(
+        status__in=["approved", "cancel_requested"], employee_id__is_active=True
+    )
+    if from_param and to_param:
+        try:
+            range_start = date.fromisoformat(from_param)
+            range_end = date.fromisoformat(to_param)
+            leave_request = leave_request.filter(start_date__lte=range_end).filter(
+                Q(end_date__gte=range_start)
+                | Q(end_date__isnull=True, start_date__gte=range_start)
+            )
+        except ValueError:
+            day = date.today()
+            leave_request = leave_request.filter(
+                start_date__month=day.month, start_date__year=day.year
+            )
+    else:
+        day = date.today()
+        if request.GET.get("date"):
+            day = datetime.strptime(request.GET.get("date"), "%Y-%m")
+        leave_request = leave_request.filter(
+            start_date__month=day.month, start_date__year=day.year
+        )
 
     departments = Department.objects.all()
     department_counts = {dep.department: 0 for dep in departments}
-    leave_request = LeaveRequest.objects.filter(status="approved")
-    leave_request = leave_request.filter(
-        start_date__month=day.month, start_date__year=day.year
-    )
     leave_dates = []
     labels = []
     for leave in leave_request:
@@ -3269,7 +3947,9 @@ def leave_type_chart(request):
 
     leave_types = LeaveType.objects.all()
     leave_type_count = {types.name: 0 for types in leave_types}
-    leave_request = LeaveRequest.objects.filter(status="approved")
+    leave_request = LeaveRequest.objects.filter(
+        status__in=["approved", "cancel_requested"]
+    )
     leave_request = leave_request.filter(
         start_date__month=day.month, start_date__year=day.year
     )
@@ -3315,53 +3995,146 @@ def leave_over_period(request):
         return JsonResponse({"no_permission": True})
 
     today = date.today()
-    if request.GET.get("period") == "month":
-        # Full current calendar month -- used by the main analytics
-        # dashboard, which wants the whole month's trend rather than just
-        # the current week.
-        start_of_month = today.replace(day=1)
-        next_month = start_of_month.replace(day=28) + timedelta(days=4)
-        end_of_month = next_month.replace(day=1) - timedelta(days=1)
-        period_dates = [
-            start_of_month + timedelta(days=i)
-            for i in range((end_of_month - start_of_month).days + 1)
-        ]
-    else:
-        start_of_week = today - timedelta(days=today.weekday())
-        period_dates = [start_of_week + timedelta(days=i) for i in range(6)]
-    leave_in_period = []
-
+    from_param = request.GET.get("from_date")
+    to_param = request.GET.get("to_date")
+    period_dates = None
+    bucket = "day"
+    if from_param and to_param:
+        try:
+            range_start = date.fromisoformat(from_param)
+            range_end = date.fromisoformat(to_param)
+            period_dates = [
+                range_start + timedelta(days=i)
+                for i in range((range_end - range_start).days + 1)
+            ]
+            bucket = request.GET.get("bucket")
+            if bucket not in ("day", "week", "month"):
+                span = len(period_dates)
+                # A whole calendar month is at most 31 days and should read day by day.
+                bucket = "day" if span <= 31 else "week" if span <= 180 else "month"
+        except ValueError:
+            period_dates = None
+    if period_dates is None:
+        if request.GET.get("period") == "month":
+            # Full current calendar month -- used by the main analytics
+            # dashboard, which wants the whole month's trend rather than just
+            # the current week.
+            start_of_month = today.replace(day=1)
+            next_month = start_of_month.replace(day=28) + timedelta(days=4)
+            end_of_month = next_month.replace(day=1) - timedelta(days=1)
+            period_dates = [
+                start_of_month + timedelta(days=i)
+                for i in range((end_of_month - start_of_month).days + 1)
+            ]
+        else:
+            start_of_week = week_start(today)
+            period_dates = [start_of_week + timedelta(days=i) for i in range(6)]
     leave_request = LeaveRequest.objects.filter(
-        status="approved",
+        status__in=["approved", "cancel_requested"],
+        employee_id__is_active=True,
         start_date__lte=period_dates[-1],
     ).filter(
         Q(end_date__gte=period_dates[0])
         | Q(end_date__isnull=True, start_date__gte=period_dates[0])
     )
-    leave_dates = []
-    for leave in leave_request:
-        for leave_date in leave.requested_dates():
-            leave_dates.append(leave_date)
+    by_department = request.GET.get("group") == "department"
+    # ``count=requests`` counts each approved request once per point instead of
+    # adding up the days it covers, so a two-day leave is one, not two.
+    count_requests = request.GET.get("count") == "requests"
+    per_day = {}
+    per_dept_day = {}
+    request_dates = []  # (department, request pk, its days) -- for count=requests
+    for leave in leave_request.select_related(
+        "employee_id__employee_work_info__department_id"
+    ):
+        dept_name = ""
+        if by_department:
+            work_info = getattr(leave.employee_id, "employee_work_info", None)
+            dept = getattr(work_info, "department_id", None)
+            dept_name = dept.department if dept else _("No department")
+        leave_dates = list(leave.requested_dates())
+        request_dates.append((dept_name, leave.pk, leave_dates))
+        for leave_date in leave_dates:
+            per_day[leave_date] = per_day.get(leave_date, 0) + 1
+            if by_department:
+                days = per_dept_day.setdefault(dept_name, {})
+                days[leave_date] = days.get(leave_date, 0) + 1
 
-    filtered_dates = [day for day in leave_dates if day in period_dates]
+    # Group the days into buckets (a bucket is clipped to the requested range).
+    def bucket_key(day):
+        if bucket == "week":
+            return week_start(day)
+        if bucket == "month":
+            return day.replace(day=1)
+        return day
+
+    buckets = {}
     for period_date in period_dates:
-        days = [
-            filtered_date
-            for filtered_date in filtered_dates
-            if filtered_date == period_date
-        ]
-        leave_in_period.append(len(days))
-    dataset = (
-        {
-            "label": _("Leave Trends"),
-            "data": leave_in_period,
-        },
-    )
+        key = bucket_key(period_date)
+        entry = buckets.setdefault(key, {"first": period_date, "last": period_date})
+        entry["last"] = period_date
 
-    labels = [period_date.strftime("%d-%m-%Y") for period_date in period_dates]
+    def bucketed(day_counts):
+        totals = {key: 0 for key in buckets}
+        for day, n in day_counts.items():
+            key = bucket_key(day)
+            if key in totals and period_dates[0] <= day <= period_dates[-1]:
+                totals[key] += n
+        return list(totals.values())
+
+    def unique_requests(department=None):
+        """Distinct requests with at least one day in each bucket."""
+        seen = {key: set() for key in buckets}
+        for dept_name, pk, days in request_dates:
+            if department is not None and dept_name != department:
+                continue
+            for day in days:
+                if period_dates[0] <= day <= period_dates[-1]:
+                    seen[bucket_key(day)].add(pk)
+        return [len(pks) for pks in seen.values()]
+
+    labels = []
+    for key, entry in buckets.items():
+        if bucket == "week":
+            first, last = entry["first"], entry["last"]
+            labels.append(
+                first.strftime("%d %b")
+                if first == last
+                else f"{first.strftime('%d %b')} - {last.strftime('%d %b')}"
+            )
+        elif bucket == "month":
+            labels.append(key.strftime("%b %Y"))
+        else:
+            labels.append(key.strftime("%d-%m-%Y"))
+
+    if by_department:
+        # Every department gets a line (flat if it had no leave), busiest first.
+        for name in Department.objects.values_list("department", flat=True):
+            per_dept_day.setdefault(name, {})
+        dataset = [
+            {
+                "label": name,
+                "data": unique_requests(name) if count_requests else bucketed(days),
+            }
+            for name, days in per_dept_day.items()
+        ]
+        dataset.sort(key=lambda d: (-sum(d["data"]), str(d["label"])))
+    else:
+        dataset = (
+            {
+                "label": _("Leave Trends"),
+                "data": unique_requests() if count_requests else bucketed(per_day),
+            },
+        )
 
     response = {
         "labels": labels,
+        # The exact days each bucket covers, so a caller can open the leave
+        # behind a point without parsing the display label back into dates.
+        "ranges": [
+            {"from": entry["first"].isoformat(), "to": entry["last"].isoformat()}
+            for entry in buckets.values()
+        ],
         "dataset": dataset,
     }
     return JsonResponse(response)
@@ -3398,27 +4171,7 @@ def leave_request_create(request):
                     available_leave = AvailableLeave.objects.get(
                         leave_type_id=leave_type_id, employee_id=employee_id
                     )
-                    if leave_request.requested_days > available_leave.available_days:
-                        leave = (
-                            leave_request.requested_days
-                            - available_leave.available_days
-                        )
-                        leave_request.approved_available_days = (
-                            available_leave.available_days
-                        )
-                        available_leave.available_days = 0
-                        available_leave.carryforward_days = (
-                            available_leave.carryforward_days - leave
-                        )
-                        leave_request.approved_carryforward_days = leave
-                    else:
-                        available_leave.available_days = (
-                            available_leave.available_days
-                            - leave_request.requested_days
-                        )
-                        leave_request.approved_available_days = (
-                            leave_request.requested_days
-                        )
+                    charge_leave_request(leave_request, available_leave)
                     leave_request.status = "approved"
                     available_leave.save()
                 if save:
@@ -3810,6 +4563,81 @@ def leave_allocation_request_update(request, req_id):
         return HorillaRedirect(request)
 
 
+def _approve_leave_allocation(request, leave_allocation_request):
+    """
+    Approve one leave allocation request: add the days to the employee's
+    balance and notify them. Returns False unless it is still "requested".
+    Shared by the single and the bulk approve views.
+    """
+    if leave_allocation_request.status != "requested":
+        return False
+    employee = leave_allocation_request.employee_id
+    if (
+        employee.available_leave.all()
+        .filter(leave_type_id=leave_allocation_request.leave_type_id)
+        .exists()
+    ):
+        available_leave = (
+            employee.available_leave.all()
+            .filter(leave_type_id=leave_allocation_request.leave_type_id)
+            .first()
+        )
+    else:
+        available_leave = AvailableLeave(
+            leave_type_id=leave_allocation_request.leave_type_id,
+            employee_id=employee,
+        )
+    available_leave.available_days += leave_allocation_request.requested_days
+    available_leave.save()
+    leave_allocation_request.status = "approved"
+    leave_allocation_request.save()
+    with contextlib.suppress(Exception):
+        notify.send(
+            request.user.employee_get,
+            recipient=leave_allocation_request.employee_id.employee_user_id,
+            verb=gettext_noop("Your leave allocation request has been approved"),
+            icon="people-circle",
+            redirect=reverse("leave-allocation-request-view")
+            + f"?id={leave_allocation_request.id}",
+        )
+    return True
+
+
+def _reject_leave_allocation(request, leave_allocation_request, reason):
+    """
+    Reject one leave allocation request (taking back days that were already
+    granted) and notify the employee. Returns False unless it is "requested"
+    or "approved". Shared by the single and the bulk reject views.
+    """
+    if leave_allocation_request.status not in ("requested", "approved"):
+        return False
+    leave_allocation_request.reject_reason = reason
+    if leave_allocation_request.status == "approved":
+        leave_type = leave_allocation_request.leave_type_id
+        requested_days = leave_allocation_request.requested_days
+        available_leave = AvailableLeave.objects.filter(
+            leave_type_id=leave_type,
+            employee_id=leave_allocation_request.employee_id,
+        ).first()
+        if available_leave:
+            available_leave.available_days = max(
+                0, available_leave.available_days - requested_days
+            )
+            available_leave.save()
+    leave_allocation_request.status = "rejected"
+    leave_allocation_request.save()
+    with contextlib.suppress(Exception):
+        notify.send(
+            request.user.employee_get,
+            recipient=leave_allocation_request.employee_id.employee_user_id,
+            verb=gettext_noop("Your leave allocation request has been rejected"),
+            icon="people-circle",
+            redirect=reverse("leave-allocation-request-view")
+            + f"?id={leave_allocation_request.id}",
+        )
+    return True
+
+
 @login_required
 @leave_allocation_reject_permission()
 def leave_allocation_request_approve(request, req_id):
@@ -3824,37 +4652,8 @@ def leave_allocation_request_approve(request, req_id):
     GET :It returns to the default leave allocation request view template.
     """
     leave_allocation_request = LeaveAllocationRequest.objects.get(id=req_id)
-    if leave_allocation_request.status == "requested":
-        employee = leave_allocation_request.employee_id
-        if (
-            employee.available_leave.all()
-            .filter(leave_type_id=leave_allocation_request.leave_type_id)
-            .exists()
-        ):
-            available_leave = (
-                employee.available_leave.all()
-                .filter(leave_type_id=leave_allocation_request.leave_type_id)
-                .first()
-            )
-        else:
-            available_leave = AvailableLeave(
-                leave_type_id=leave_allocation_request.leave_type_id,
-                employee_id=employee,
-            )
-        available_leave.available_days += leave_allocation_request.requested_days
-        available_leave.save()
-        leave_allocation_request.status = "approved"
-        leave_allocation_request.save()
+    if _approve_leave_allocation(request, leave_allocation_request):
         messages.success(request, _("Leave allocation request approved successfully"))
-        with contextlib.suppress(Exception):
-            notify.send(
-                request.user.employee_get,
-                recipient=leave_allocation_request.employee_id.employee_user_id,
-                verb=gettext_noop("Your leave allocation request has been approved"),
-                icon="people-circle",
-                redirect=reverse("leave-allocation-request-view")
-                + f"?id={leave_allocation_request.id}",
-            )
     else:
         messages.error(request, _("The leave allocation request can't be approved"))
     return HorillaRedirect(request)
@@ -3884,35 +4683,12 @@ def leave_allocation_request_reject(request, req_id):
         if request.method == "POST":
             form = LeaveAllocationRequestRejectForm(request.POST)
             if form.is_valid():
-                leave_allocation_request.reject_reason = form.cleaned_data["reason"]
-                if leave_allocation_request.status == "approved":
-                    leave_type = leave_allocation_request.leave_type_id
-                    requested_days = leave_allocation_request.requested_days
-                    available_leave = AvailableLeave.objects.filter(
-                        leave_type_id=leave_type,
-                        employee_id=leave_allocation_request.employee_id,
-                    ).first()
-                    available_leave.available_days = max(
-                        0, available_leave.available_days - requested_days
-                    )
-
-                    available_leave.save()
-                leave_allocation_request.status = "rejected"
-                leave_allocation_request.save()
+                _reject_leave_allocation(
+                    request, leave_allocation_request, form.cleaned_data["reason"]
+                )
                 messages.success(
                     request, _("Leave allocation request rejected successfully")
                 )
-                with contextlib.suppress(Exception):
-                    notify.send(
-                        request.user.employee_get,
-                        recipient=leave_allocation_request.employee_id.employee_user_id,
-                        verb=gettext_noop(
-                            "Your leave allocation request has been rejected"
-                        ),
-                        icon="people-circle",
-                        redirect=reverse("leave-allocation-request-view")
-                        + f"?id={leave_allocation_request.id}",
-                    )
                 return HorillaRedirect(request)
         return render(
             request,
@@ -3981,6 +4757,86 @@ def leave_allocation_request_delete(request, req_id):
     else:
 
         return redirect(reverse("leave-allocation-request-view"))
+
+
+def _can_decide_leave_allocation(request, leave_allocation_request):
+    """Approve / reject right, same rule as leave_allocation_reject_permission."""
+    work_info = getattr(
+        leave_allocation_request.employee_id, "employee_work_info", None
+    )
+    manager = work_info.reporting_manager_id if work_info else None
+    return request.user.has_perm("leave.delete_leaveallocationrequest") or (
+        manager is not None and request.user.employee_get == manager
+    )
+
+
+def _can_delete_leave_allocation(request, leave_allocation_request):
+    """Delete right, same rule as leave_allocation_delete_permission."""
+    return _can_decide_leave_allocation(request, leave_allocation_request) or (
+        request.user.employee_get == leave_allocation_request.employee_id
+    )
+
+
+@login_required
+@require_http_methods(["POST"])
+def leave_allocation_bulk_approve(request):
+    """
+    Approve a bulk of leave allocation requests. Reports how many were approved
+    (X-Hlv-Bulk-Result); the browser shows them in a result dialog.
+    """
+    ids = _posted_ids(request)
+    done = 0
+    for req_id in ids:
+        allocation = LeaveAllocationRequest.objects.filter(id=req_id).first()
+        if allocation and _can_decide_leave_allocation(request, allocation):
+            if _approve_leave_allocation(request, allocation):
+                done += 1
+    return with_bulk_result(JsonResponse({"message": "Success"}), done, len(ids) - done)
+
+
+@login_required
+@require_http_methods(["POST"])
+def leave_allocation_bulk_reject(request):
+    """
+    Reject a bulk of leave allocation requests with one reason. Reports how many
+    were rejected (X-Hlv-Bulk-Result).
+    """
+    ids = _posted_ids(request)
+    reason = (request.POST.get("reason") or "").strip()
+    if not reason:
+        return with_bulk_result(
+            JsonResponse({"message": "A rejection reason is required."}, status=400),
+            0,
+            len(ids),
+        )
+    done = 0
+    for req_id in ids:
+        allocation = LeaveAllocationRequest.objects.filter(id=req_id).first()
+        if allocation and _can_decide_leave_allocation(request, allocation):
+            if _reject_leave_allocation(request, allocation, reason):
+                done += 1
+    return with_bulk_result(JsonResponse({"message": "Success"}), done, len(ids) - done)
+
+
+@login_required
+@require_http_methods(["POST"])
+def leave_allocation_bulk_delete(request):
+    """
+    Delete a bulk of leave allocation requests. Only "requested" ones can be
+    deleted, the same rows whose Delete button is enabled in the list; approved
+    and rejected ones are left alone. The browser works the Total / Deleted /
+    Failed numbers out from which ids still exist, so no counts are returned here.
+    """
+    for req_id in _posted_ids(request):
+        allocation = LeaveAllocationRequest.objects.filter(id=req_id).first()
+        if (
+            allocation
+            and allocation.status == "requested"
+            and _can_delete_leave_allocation(request, allocation)
+        ):
+            with contextlib.suppress(ProtectedError):
+                allocation.delete()
+    return JsonResponse({"message": "Success"})
 
 
 @login_required
@@ -4190,6 +5046,171 @@ def user_request_select_filter(request):
     return JsonResponse(context)
 
 
+def _reset_policy(leave_type):
+    """A line saying when a leave type resets, how much it gives and what it carries forward."""
+    if not leave_type.reset:
+        reset = _("Never Resets")
+    elif leave_type.reset_based == "monthly":
+        day = leave_type.reset_day
+        reset = _("Resets Monthly On %(day)s") % {
+            "day": (
+                _("The Last Day") if day == "last day" else _("Day %(n)s") % {"n": day}
+            )
+        }
+    elif leave_type.reset_based == "yearly":
+        day = leave_type.reset_day
+        month = calendar.month_name[int(leave_type.reset_month or 1)]
+        reset = _("Resets Yearly On %(day)s %(month)s") % {
+            "day": _("The Last Day Of") if day == "last day" else day,
+            "month": month,
+        }
+    elif leave_type.reset_based == "weekly":
+        reset = _("Resets Every %(day)s") % {
+            "day": calendar.day_name[int(leave_type.reset_weekend or 0)]
+        }
+    else:
+        reset = _("Resets Every %(n)s Days") % {
+            "n": _days(leave_type.custom_reset_days or 1)
+        }
+    if leave_type.carryforward_type == "no carryforward":
+        carry = _("No Carry Forward")
+    elif leave_type.carryforward_max is None:
+        carry = _("Carry Forward, No Limit")
+    else:
+        carry = _("Carry Forward Up To %(n)s Days") % {
+            "n": _days(leave_type.carryforward_max)
+        }
+        if leave_type.carryforward_type == "carryforward expire":
+            carry += " (" + str(_("Expires")) + ")"
+    allowance = _("%(n)s Days Each Reset") % {"n": _days(leave_type.total_days)}
+    return " · ".join(str(part) for part in (reset, allowance, carry))
+
+
+def _own_leave_request(request_id):
+    """The request a form is editing (so it isn't counted against itself), from its id, or ``None``."""
+    try:
+        return (
+            LeaveRequest.objects.filter(pk=int(request_id)).first()
+            if request_id
+            else None
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _forecast_report(available_leave, end_date, needed, own_request_id=None):
+    """
+    The forecast shown on the leave request form: the balance now, each reset on the way to the day the leave
+    ends, what is already taken from that cycle and what is left after this request. Judged the same way the
+    form's validation is.
+    """
+    own = _own_leave_request(own_request_id)
+    result = forecast.check(
+        available_leave, end_date, needed, exclude=own, include_pending=True
+    )
+    balance = result.balance
+    leave_type = available_leave.leave_type_id
+    fmt = "%d %b %Y"
+    now_available = available_leave.available_days or 0
+    now_carryforward = available_leave.carryforward_days or 0
+    steps = [
+        {
+            "date": timezone.localdate().strftime(fmt),
+            "event": _("Balance Now"),
+            "scheduled": "",
+            "not_applied": False,
+            "allowance": _days(now_available),
+            "carryforward": _days(now_carryforward),
+            "balance": _days(now_available + now_carryforward),
+        }
+    ]
+    reset_label = (
+        _("%(kind)s Reset") % {"kind": leave_type.get_reset_based_display()}
+        if leave_type.reset_based
+        else _("Reset")
+    )
+    # A leave the balance held now covers is taken from it; the resets on the way are listed because they refill
+    # what is left, which is the figure the form ends on.
+    shown = balance.steps
+    after = ()  # the resets that refill a balance a leave was taken from
+    if result.kind == forecast.OK_NOW:
+        shown = after = forecast.reference_steps(
+            available_leave, end_date, needed, exclude=own, include_pending=True
+        )
+    for step in shown:
+        event = reset_label if step["kind"] == "reset" else _("Carry Forward Expiry")
+        if step.get(
+            "due_now"
+        ):  # the date has passed; the scheduler applies it at its next run
+            event = "%s (%s)" % (event, _("Due Now"))
+        steps.append(
+            {
+                "date": step["date"].strftime(fmt),
+                "event": event,
+                # A reset applied late also shows the day it was meant for.
+                "scheduled": (
+                    step["scheduled"].strftime(fmt)
+                    if step["scheduled"] != step["date"]
+                    else ""
+                ),
+                # Past its date and still to be applied by the leave reset job.
+                "not_applied": bool(step.get("due_now")),
+                "allowance": _days(step["allowance"]),
+                "carryforward": _days(step["carryforward"]),
+                "balance": _days(step["allowance"] + step["carryforward"]),
+            }
+        )
+    refilled_on = next(
+        (step["date"] for step in reversed(after) if step["kind"] == "reset"), None
+    )
+    deductions = []
+    if balance.pending:
+        deductions.append((_("Waiting Requests"), "-" + _days(balance.pending)))
+    deductions.append((_("This Request"), "-" + _days(needed)))
+    fmt_range = "%d %b %Y"
+    booked = []
+    upcoming = (
+        forecast._employee_requests(available_leave, ("requested", "approved"), own)
+        .filter(end_date__gte=timezone.localdate())
+        .order_by("start_date")[:10]
+    )
+    for other in upcoming:
+        dates = other.start_date.strftime(fmt_range)
+        if other.end_date != other.start_date:
+            dates += " - " + other.end_date.strftime(fmt_range)
+        status = _("Approved") if other.status == "approved" else _("Waiting")
+        if other.provided_cycle:
+            status = "%s · %s" % (status, _("Forecasted"))
+        booked.append(
+            {"dates": dates, "days": _days(other.requested_days or 0), "status": status}
+        )
+    return {
+        "available": round(balance.total + balance.pending, 3),
+        "booked": booked,
+        "kind": result.kind,
+        "policy": _reset_policy(leave_type),
+        "steps": steps,
+        "has_unapplied": any(step["not_applied"] for step in steps),
+        "deductions": deductions,
+        "left": _days(
+            forecast.left_after(available_leave, balance, result.needed, after)
+        ),
+        # A leave the balance now covers comes off it first; ``left_now`` is what that leaves until the reset on
+        # ``refilled_on`` (the last one listed) refills it, which ``left`` counts.
+        "left_now": _days(balance.total - result.needed) if refilled_on else "",
+        "refilled_on": refilled_on.strftime(fmt) if refilled_on else "",
+        "short_by": _days(result.shortfall),
+        "reset_on": balance.cycle_start,
+    }
+
+
+def _can_see_forecast(user):
+    """The forecast table is for HR and managers; an employee only sees the balance."""
+    from base.templatetags.basefilters import is_reportingmanager
+
+    return user.has_perm("leave.view_availableleave") or is_reportingmanager(user)
+
+
 @login_required
 @hx_request_required
 def employee_available_leave_count(request):
@@ -4225,24 +5246,22 @@ def employee_available_leave_count(request):
     total_leave_days = available_leave.total_leave_days if available_leave else 0
     forcasted_days = 0
 
-    effective_requested_days = None
+    effective_days = None
     try:
         end_date = datetime.strptime(end_date_str, "%Y-%m-%d").date()
     except (TypeError, ValueError):
         end_date = None
 
-    if leave_type_id and start_date and end_date:
+    if leave_type_id and start_date and end_date and end_date >= start_date:
         leave_type = LeaveType.objects.filter(id=leave_type_id).first()
         if leave_type:
-            requested_days = calculate_requested_days(
-                start_date, end_date, start_date_breakdown, end_date_breakdown
-            )
-            effective_requested_days = cal_effective_requested_days(
-                start_date=start_date,
-                end_date=end_date,
-                leave_type_id=leave_type,
-                requested_days=requested_days,
-                employee=employee_id,
+            effective_days = effective_requested_days(
+                employee_id,
+                start_date,
+                end_date,
+                leave_type,
+                start_date_breakdown,
+                end_date_breakdown,
             )
 
     if not leave_type_id or not start_date:
@@ -4265,23 +5284,33 @@ def employee_available_leave_count(request):
     forcasted_days = 0
     pending_requests_days = 0
 
+    reset_on = None
+    report = None
     if available_leave:
-        leave_type = available_leave.leave_type_id
-        total_leave_days = available_leave.total_leave_days
-
-        next_reset = leave_type.leave_type_next_reset_date()
-        if next_reset and start_date >= next_reset:
-            forcasted_days = available_leave.forcasted_leaves(start_date)
-
-            if leave_type.carryforward_type == "no carryforward":
-                total_leave_days = 0
-            elif (
-                leave_type.carryforward_type in ["carryforward", "carryforward expire"]
-                and leave_type.carryforward_max < total_leave_days
-            ):
-                total_leave_days = leave_type.carryforward_max
-
-            total_leave_days += forcasted_days
+        # The most that could be requested for these dates: what is held now, or what a reset before the end leaves.
+        best = forecast.best_balance(available_leave, end_date or start_date)
+        total_leave_days = max(best.total, 0)
+        if best.resets:
+            reset_on = best.cycle_start
+            forcasted_days = available_leave.leave_type_id.total_days or 0
+        if (
+            available_leave.leave_type_id.limit_leave
+            and end_date
+            and end_date >= start_date
+            and effective_days
+        ):
+            report = _forecast_report(
+                available_leave,
+                end_date,
+                effective_days,
+                request.GET.get("leave_request"),
+            )
+            # The badge shows the balance this request is judged against, the same figure the forecast ends on.
+            total_leave_days = max(report["available"], 0)
+            if report["kind"] != forecast.OK_FORECAST:
+                forcasted_days = (
+                    0  # the request comes off what is held now: no forecast to point at
+                )
 
         # Only query pending requests if we have a valid employee
         if available_leave.employee_id_id:
@@ -4316,10 +5345,12 @@ def employee_available_leave_count(request):
         "available_leave": available_leave,
         "total_leave_days": total_leave_days,
         "forcasted_days": forcasted_days,
+        "reset_on": reset_on,
+        "report": report,
+        "can_see_forecast": _can_see_forecast(request.user),
         "pending_requests": pending_requests_days,
-        "effective_requested_days": effective_requested_days,
-        "zero_requested_days": effective_requested_days is not None
-        and effective_requested_days <= 0,
+        "effective_requested_days": effective_days,
+        "zero_requested_days": effective_days is not None and effective_days <= 0,
         "holiday_names": holiday_names,
     }
     return render(
@@ -4341,7 +5372,7 @@ def cut_available_leave(request, instance_id):
     form = PenaltyAccountForm(employee=instance.employee_id)
     available = AvailableLeave.objects.filter(employee_id=instance.employee_id)
     if request.method == "POST":
-        form = PenaltyAccountForm(request.POST)
+        form = PenaltyAccountForm(request.POST, employee=instance.employee_id)
         if form.is_valid():
             penalty_instance = form.instance
             penalty = PenaltyAccounts()
@@ -4354,7 +5385,7 @@ def cut_available_leave(request, instance_id):
             penalty.minus_leaves = penalty_instance.minus_leaves
             penalty.penalty_amount = penalty_instance.penalty_amount
             penalty.save()
-            form = PenaltyAccountForm()
+            form = PenaltyAccountForm(employee=instance.employee_id)
             messages.success(request, _("Penalty/Fine added"))
     return render(
         request,
@@ -4514,8 +5545,11 @@ def view_leaverequest_comment(request, leave_id):
 
     if request.FILES:
         files = request.FILES.getlist("files")
-        comment_id = request.GET["comment_id"]
-        comment = LeaverequestComment.objects.get(id=comment_id)
+        comment = _comment_on(
+            LeaverequestComment, request.GET.get("comment_id"), leave_id
+        )
+        if comment is None:
+            return render(request, "decorator_404.html")
         attachments = []
         for file in files:
             file_instance = LeaverequestFile()
@@ -4552,6 +5586,16 @@ def create_allocationrequest_comment(request, leave_id):
     form = LeaveallocationrequestcommentForm(
         initial={"employee_id": emp.id, "request_id": leave_id}
     )
+    # Same rule as viewing these comments: the owner, their manager, an
+    # approver named for the request, or a holder of the permission.
+    if not _may_act_on_leave_request(
+        request,
+        leave,
+        "leave.add_leaveallocationrequestcomment",
+        owner_allowed=True,
+    ):
+        messages.warning(request, _("You don't have permission"))
+        return render(request, "decorator_404.html")
 
     if request.method == "POST":
         form = LeaveallocationrequestcommentForm(request.POST)
@@ -4677,8 +5721,11 @@ def view_allocationrequest_comment(request, leave_id):
 
     if request.FILES:
         files = request.FILES.getlist("files")
-        comment_id = request.GET["comment_id"]
-        comment = LeaveallocationrequestComment.objects.get(id=comment_id)
+        comment = _comment_on(
+            LeaveallocationrequestComment, request.GET.get("comment_id"), leave_id
+        )
+        if comment is None:
+            return render(request, "decorator_404.html")
         attachments = []
         for file in files:
             file_instance = LeaverequestFile()
@@ -5076,15 +6123,15 @@ if apps.is_installed("attendance"):
         LeaverequestFile.objects.filter(
             id__in=ids, compensatoryleaverequestcomment__in=comments
         ).delete()
-        if request.GET.get("compensatory"):
-            comments = comments.filter(request_id=leave_id).order_by("-created_at")
-            template = "leave/compensatory_leave/compensatory_leave_comment.html"
-        else:
-            comments = comments.filter(request_id=leave_id).order_by("-created_at")
-            template = "leave/leave_request/leave_comment.html"
+        # These are CompensatoryLeaverequestComment rows, so the compensatory
+        # template is the only one that can render them: the other branch fed
+        # them to leave/leave_request/leave_comment.html, which reads
+        # `leave_request` out of a context that never had it and 500s on
+        # {% url %}. The single caller always sends ?compensatory=True.
+        comments = comments.filter(request_id=leave_id).order_by("-created_at")
         return render(
             request,
-            template,
+            "leave/compensatory_leave/compensatory_leave_comment.html",
             {
                 "comments": comments,
                 "request_id": leave_id,
@@ -5462,6 +6509,18 @@ if apps.is_installed("attendance"):
         """
         This method is used to show Leave request comments
         """
+        comp_leave = CompensatoryLeaveRequest.objects.filter(id=comp_leave_id).first()
+        if not comp_leave:
+            return HttpResponse()
+        if not _may_act_on_leave_request(
+            request,
+            comp_leave,
+            "leave.view_compensatoryleaverequestcomment",
+            owner_allowed=True,
+        ):
+            messages.warning(request, _("You don't have permission"))
+            return render(request, "decorator_404.html")
+
         comments = CompensatoryLeaverequestComment.objects.filter(
             request_id=comp_leave_id
         ).order_by("-created_at")
@@ -5471,8 +6530,13 @@ if apps.is_installed("attendance"):
 
         if request.FILES:
             files = request.FILES.getlist("files")
-            comment_id = request.GET["comment_id"]
-            comment = CompensatoryLeaverequestComment.objects.get(id=comment_id)
+            comment = _comment_on(
+                CompensatoryLeaverequestComment,
+                request.GET.get("comment_id"),
+                comp_leave_id,
+            )
+            if comment is None:
+                return render(request, "decorator_404.html")
             attachments = []
             for file in files:
                 file_instance = LeaverequestFile()
@@ -5503,6 +6567,14 @@ if apps.is_installed("attendance"):
             return HorillaRedirect(
                 request, message=_("Compensatory leave request not found.")
             )
+        if not _may_act_on_leave_request(
+            request,
+            comp_leave,
+            "leave.add_compensatoryleaverequestcomment",
+            owner_allowed=True,
+        ):
+            messages.warning(request, _("You don't have permission"))
+            return render(request, "decorator_404.html")
 
         emp = request.user.employee_get
         form = CompensatoryLeaveRequestcommentForm(
@@ -5741,6 +6813,8 @@ def employee_view_individual_leave_tab(request, pk, **kwargs):
         return HorillaRedirect(
             request, message=_("No leave request found matching the query.")
         )
+    if not can_view_employee_leave(request, employee):
+        return handle_no_permission(request)
     instances = (
         LeaveRequest.objects.filter(employee_id=employee)
         if apps.is_installed("leave")
@@ -5922,6 +6996,22 @@ def leave_type_condition_delete(request, leave_type_id, condition_id):
     )
 
 
+def _ledger_context(instance):
+    """What the leave ledger sidebar shows for one balance."""
+    next_reset = instance.forecast_next_reset()
+    return {
+        "instance": instance,
+        "ledger": instance.build_ledger(),
+        "forecast": next_reset,
+        "days_to_reset": (
+            (next_reset["date"] - timezone.localdate()).days if next_reset else None
+        ),
+        "provided_ahead": instance.provided_ahead_days(),
+        "expiry_forecast": instance.forecast_carryforward_expiry(),
+        "reset_due": instance.is_reset_due(),
+    }
+
+
 @login_required
 @hx_request_required
 @permission_required("leave.view_availableleave")
@@ -5936,9 +7026,81 @@ def leave_balance_ledger(request, pk):
     return render(
         request,
         "cbv/assigned_leave/leave_ledger_sidebar.html",
+        _ledger_context(instance),
+    )
+
+
+@login_required
+@hx_request_required
+@permission_required("leave.change_availableleave")
+@require_http_methods(["POST"])
+def leave_balance_reset(request, pk):
+    """
+    Runs the missed reset for one available leave and re-renders its ledger sidebar.
+    """
+    instance = AvailableLeave.find(pk)
+    if not instance:
+        messages.error(request, _("Leave balance not found."))
+        return HttpResponse("")
+    applied = instance.is_reset_due() and reset_available_leave(
+        instance,
+        timezone.localdate(),
+        reset_reason=gettext_noop("Leave reset manually"),
+        expiry_reason=gettext_noop("Carryforward expired manually"),
+    )
+    if applied:
+        messages.success(request, _("Missed leave reset applied."))
+    else:
+        messages.info(request, _("No reset is due for this leave balance."))
+    return render(
+        request,
+        "cbv/assigned_leave/leave_ledger_sidebar.html",
+        {**_ledger_context(instance), "after_reset": True},
+    )
+
+
+@login_required
+@hx_request_required
+@permission_required("leave.change_leavetype")
+@require_http_methods(["POST"])
+def leave_type_run_missed_resets(request, pk):
+    """
+    Runs every missed reset for one leave type and reports the outcome as JSON.
+    """
+    leave_type = LeaveType.find(pk)
+    if not leave_type:
+        return JsonResponse({"error": __("Leave type not found.")}, status=404)
+    if not leave_type.reset:
+        return JsonResponse(
+            {"error": __("This leave type does not reset.")}, status=400
+        )
+    total_count = leave_type.employee_available_leave.count()
+    result = run_missed_resets(
+        leave_type,
+        reset_reason=gettext_noop("Leave reset manually"),
+        expiry_reason=gettext_noop("Carryforward expired manually"),
+    )
+    reset_count = len(result["reset"])
+    failed_count = len(result["failed"])
+    return JsonResponse(
         {
-            "instance": instance,
-            "ledger": instance.build_ledger(),
-            "forecast": instance.forecast_next_reset(),
-        },
+            "reset": reset_count,
+            "failed": failed_count,
+            "not_due": max(total_count - reset_count - failed_count, 0),
+            "reset_rows": [
+                {
+                    "name": str(row["available_leave"].employee_id),
+                    "before": row["before"],
+                    "after": row["after"],
+                }
+                for row in result["reset"][:100]
+            ],
+            "failed_rows": [
+                {
+                    "name": str(row["available_leave"].employee_id),
+                    "error": row["error"],
+                }
+                for row in result["failed"][:100]
+            ],
+        }
     )

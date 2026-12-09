@@ -10,6 +10,8 @@ access; see PYSEC-2026-2860.)
 Every caller routes through generate_pdf, so the guard lives there.
 """
 
+from unittest.mock import patch
+
 from django.test import SimpleTestCase
 
 from base.methods import generate_pdf
@@ -53,12 +55,19 @@ class GeneratePdfXssGuardTests(SimpleTestCase):
     def test_ordinary_payslip_markup_still_renders(self):
         # Over-blocking would break payslip and document generation outright,
         # so the negative case matters as much as the positive ones.
-        response = generate_pdf(
+        #
+        # The renderer is stubbed: template_pdf turns any rendering failure
+        # into a 500, so asserting only "not 400" passed even
+        # when no PDF was produced. With the stub the response must be a real
+        # 200 PDF, which proves the guard let the markup through.
+        markup = (
             "<html><body><h1>Payslip</h1><table><tr><td>Basic</td>"
-            "<td>50000</td></tr></table></body></html>",
-            {},
-            path=False,
-            title="Payslip",
+            "<td>50000</td></tr></table></body></html>"
         )
+        with patch("base.methods.html_to_pdf", return_value=b"%PDF-1.4") as pdf:
+            response = generate_pdf(markup, {}, path=False, title="Payslip")
 
-        self.assertNotEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/pdf")
+        self.assertEqual(response.content, b"%PDF-1.4")
+        self.assertIn(markup, pdf.call_args.args[0])

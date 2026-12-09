@@ -12,6 +12,7 @@ from django.template.loader import render_to_string
 
 from base.backends import ConfiguredEmailBackend
 from employee.models import EmployeeWorkInformation
+from horilla.horilla_middlewares import get_selected_company, set_selected_company
 from payroll.models.models import Payslip
 from payroll.views.views import payslip_pdf
 
@@ -30,10 +31,19 @@ class MailSendThread(Thread):
         self.request = request
         self.host = request.get_host()
         self.protocol = "https" if request.is_secure() else "http"
+        # The thread starts without the request's selected company, which the
+        # payslip PDF's currency (and every company-scoped query) depends on.
+        self.company_id = get_selected_company()
 
     def run(self) -> None:
         super().run()
+        set_selected_company(self.company_id)
         for record in list(self.result_dict.values()):
+            employee = record["instances"][0].employee_id
+            to_mail = employee.get_mail()
+            if not to_mail:
+                # Nowhere to send it: the payslips stay marked as not sent
+                continue
             html_message = render_to_string(
                 "payroll/mail_templates/default.html",
                 {
@@ -62,12 +72,15 @@ class MailSendThread(Thread):
                             "utf-8", errors="ignore"
                         ),
                     )
-            employee = record["instances"][0].employee_id
             email_backend = ConfiguredEmailBackend()
             display_email_name = email_backend.dynamic_from_email_with_display_name
             if self.request:
                 try:
-                    display_email_name = f"{self.request.user.employee_get.get_full_name()} <{self.request.user.employee_get.email}>"
+                    sender = self.request.user.employee_get
+                    if sender.email:
+                        display_email_name = (
+                            f"{sender.get_full_name()} <{sender.email}>"
+                        )
                 except:
                     logger.error(Exception)
 
@@ -75,7 +88,7 @@ class MailSendThread(Thread):
                 f"Hello, {record['instances'][0].get_name()} Your Payslips is Ready!",
                 html_message,
                 display_email_name,
-                [employee.get_mail()],
+                [to_mail],
                 reply_to=[display_email_name],
             )
             email.attachments = attachments
@@ -83,8 +96,10 @@ class MailSendThread(Thread):
             # Send the email
             email.content_subtype = "html"
             try:
-                email.send()
-                Payslip.objects.filter(id__in=self.ids).update(sent_to_employee=True)
+                if email.send():
+                    Payslip.objects.filter(
+                        id__in=[instance.id for instance in record["instances"]]
+                    ).update(sent_to_employee=True)
             except Exception as e:
                 logger.exception(e)
 

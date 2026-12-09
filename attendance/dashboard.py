@@ -5,41 +5,56 @@ Accessible at /attendance/dashboard/modern/ alongside the existing dashboard.
 """
 
 import calendar
+import logging
 from datetime import date, datetime, timedelta
 
-from django.contrib.auth.decorators import login_required
 from django.db.models import Count, Q, Sum
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.utils.translation import gettext as _
 
 from base.decorators import manager_can_enter
+from base.models import Department, EmployeeShift, WorkType
+from horilla.decorators import login_required
+from horilla.week import week_start as _calendar_week_start
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_period(request):
     """Parse from_date and to_date from GET params. Defaults to current month."""
     today = date.today()
+    month_start, month_end = _current_month_bounds()
     from_str = request.GET.get("from_date")
     to_str = request.GET.get("to_date")
     try:
-        from_date = date.fromisoformat(from_str) if from_str else today.replace(day=1)
+        from_date = date.fromisoformat(from_str) if from_str else month_start
     except (ValueError, TypeError):
-        from_date = today.replace(day=1)
+        from_date = month_start
     try:
-        to_date = date.fromisoformat(to_str) if to_str else today
+        to_date = date.fromisoformat(to_str) if to_str else month_end
     except (ValueError, TypeError):
-        to_date = today
+        to_date = month_end
+    if to_date < from_date:
+        from_date, to_date = to_date, from_date
     return from_date, to_date
+
+
+def _period_label(from_date, to_date):
+    """Human label for a period: "October 2026" for a single month, else a range."""
+    if from_date.year == to_date.year and from_date.month == to_date.month:
+        return from_date.strftime("%B %Y")
+    if from_date == to_date:
+        return from_date.strftime("%b %d, %Y")
+    return f"{from_date.strftime('%b %d, %Y')} – {to_date.strftime('%b %d, %Y')}"
 
 
 def _current_month_bounds():
     """First and last calendar day of the current month (server "today").
 
-    Used by the charts that must always reflect the present month
-    regardless of the dashboard's own from/to period picker - see
-    attendance_weekly_trend, attendance_overview, attendance_late_early_data
-    and attendance_hours_distribution. (The KPI cards in attendance_kpi_data
-    are day-scoped instead - see that function's own docstring.)
+    Default period for the charts when the dashboard's from/to period
+    picker sends no dates. (The KPI cards in attendance_kpi_data are
+    day-scoped instead - see that function's own docstring.)
     """
     today = date.today()
     start = today.replace(day=1)
@@ -48,7 +63,7 @@ def _current_month_bounds():
     return start, end
 
 
-def _missing_punches_employees(today=None):
+def _missing_punches_employees(today=None, employee_ids=None):
     """
     Active employees who should already be at work today but haven't
     clocked in: their shift's scheduled start time for today has already
@@ -57,6 +72,11 @@ def _missing_punches_employees(today=None):
 
     Employees with no shift assigned are skipped entirely -- there's no
     schedule to compare "has it started" against.
+
+    `employee_ids`, when given (e.g. a manager's team-scoped id list from
+    base.dashboard._scoped_active_employee_ids), restricts the candidates
+    to that set -- shared with the main HR dashboard's own Offline KPI so
+    both cards agree on both definition and scope.
     """
     from attendance.models import AttendanceActivity
     from base.models import EmployeeShiftSchedule
@@ -68,7 +88,7 @@ def _missing_punches_employees(today=None):
     weekday = today.strftime("%A").lower()
 
     on_leave_ids = LeaveRequest.employees_on_leave_today(
-        today=today, status="approved"
+        today=today, status=["approved", "cancel_requested"]
     ).values_list("employee_id", flat=True)
     checked_in_ids = AttendanceActivity.objects.filter(
         attendance_date=today
@@ -80,6 +100,8 @@ def _missing_punches_employees(today=None):
         .exclude(id__in=checked_in_ids)
         .select_related("employee_work_info__shift_id")
     )
+    if employee_ids is not None:
+        candidates = candidates.filter(id__in=employee_ids)
 
     shift_ids = {
         emp.employee_work_info.shift_id_id
@@ -108,22 +130,103 @@ def _missing_punches_employees(today=None):
     return Employee.objects.filter(id__in=missing_ids)
 
 
-def _latest_attendance_date(reference_date=None):
-    """Return the latest attendance_date that actually has records.
+def _scoped_employees(request):
+    """Active employees, restricted to a reporting manager's subordinates
+    when they lack attendance.view_attendance; unrestricted otherwise."""
+    from base.methods import filtersubordinatesemployeemodel
+    from employee.models import Employee
 
-    Falls back to the given reference_date (or today) if no attendance exists at all,
-    so callers can still execute their queries with a safe default.
+    employees = Employee.objects.filter(is_active=True)
+    return filtersubordinatesemployeemodel(
+        request, employees, perm="attendance.view_attendance"
+    )
+
+
+def expected_employee_ids(employees, start, end):
+    """
+    Ids of the employees expected to attend between start and end: those
+    with a shift, plus anyone without one who actually has attendance in
+    the range. The shift is optional and someone without one can still
+    clock in; they count when they do, but are never "absent". Used for the
+    expected / absent / rate figures here and on the main dashboard.
     """
     from attendance.models import Attendance
 
-    ref = reference_date or date.today()
-    latest = (
-        Attendance.objects.filter(attendance_date__lte=ref)
-        .order_by("-attendance_date")
-        .values_list("attendance_date", flat=True)
-        .first()
+    with_shift = set(
+        employees.filter(employee_work_info__shift_id__isnull=False).values_list(
+            "id", flat=True
+        )
     )
-    return latest or ref
+    attended = set(
+        Attendance.objects.filter(
+            employee_id__in=employees,
+            attendance_date__gte=start,
+            attendance_date__lte=end,
+        ).values_list("employee_id", flat=True)
+    )
+    return with_shift | attended
+
+
+def half_day_leave_q(day):
+    """
+    Leave requests that are only half a day on ``day``: day itself is a
+    half-day boundary. A multi-day leave's middle days are always full days,
+    however its start and end are split.
+    """
+    halves = ["first_half", "second_half"]
+    return Q(start_date=day, start_date_breakdown__in=halves) | Q(
+        end_date=day, end_date_breakdown__in=halves
+    )
+
+
+def leave_employee_ids(leaves, day):
+    """
+    (on leave, on full-day leave) employee id sets for ``day`` from
+    ``leaves``, the approved leave requests that cover it.
+    """
+    on_leave = set(leaves.values_list("employee_id", flat=True))
+    full_day = set(
+        leaves.exclude(half_day_leave_q(day)).values_list("employee_id", flat=True)
+    )
+    return on_leave, full_day
+
+
+def expected_today_ids(employees, day, present_ids, on_leave_ids):
+    """
+    Ids of the employees expected in on ``day``, for the attendance rate on
+    both dashboards: expected_employee_ids, less anyone on approved leave,
+    plus whoever is present anyway (e.g. in for the other half of a half-day
+    leave), so the rate never goes over 100%. On a working day this is
+    exactly present + not checked in.
+    """
+    return (expected_employee_ids(employees, day, day) - on_leave_ids) | present_ids
+
+
+def _expected_attendance_days(employees, start, end):
+    """
+    {employee id: [dates]} as in _expected_work_days for employees with a
+    shift. An employee without a shift is expected only on the days they
+    actually attended, so they are never counted absent.
+    """
+    from attendance.models import Attendance
+
+    expected = _expected_work_days(employees, start, end)
+    without_shift = set(
+        employees.filter(employee_work_info__shift_id__isnull=True).values_list(
+            "id", flat=True
+        )
+    )
+    if without_shift:
+        attended = {}
+        for row in Attendance.objects.filter(
+            employee_id__in=without_shift,
+            attendance_date__gte=start,
+            attendance_date__lte=end,
+        ).values("employee_id", "attendance_date"):
+            attended.setdefault(row["employee_id"], set()).add(row["attendance_date"])
+        for emp_id in without_shift:
+            expected[emp_id] = sorted(attended.get(emp_id, ()))
+    return expected
 
 
 @login_required
@@ -137,73 +240,86 @@ def attendance_dashboard_view(request):
 def attendance_kpi_data(request):
     """Return attendance KPI summary data as JSON.
 
-    Every card here (Present Today, On Time, Late Arrival, Pending, OT
-    Pending) is a real-time, current-day snapshot (attendance_date =
-    today) - unlike the charts elsewhere in this file (Attendance Trend,
-    Attendance Overview, Late Arrival & Early Departure, Hours
-    Distribution), which are scoped to the whole current month via
-    _current_month_bounds().
+    Every card here (Checked In Today, On Time, Late Arrival, Not Checked
+    In Today, OT Pending) is a real-time, current-day snapshot
+    (attendance_date = today) - unlike the charts elsewhere in this file,
+    which follow the dashboard's from/to period picker via _parse_period().
     """
     from attendance.filters import get_expected_to_check_in
     from attendance.models import Attendance, AttendanceLateComeEarlyOut
-    from employee.models import Employee
+    from leave.models import LeaveRequest
 
-    employees = Employee.objects.filter(is_active=True)
+    employees = _scoped_employees(request)
     total_employees = employees.count()
 
-    # Deliberately NOT routed through _latest_attendance_date(): that
-    # fallback would silently substitute an older date with data, so the
-    # card's own label ("Present Today") and the date actually being
-    # filtered/linked to would disagree - a 0 for today is a more honest
-    # result than a non-zero count for some other day.
+    # Strictly today's date, with no fallback to an older day that has data:
+    # the card's own label ("Checked In Today") and the date actually being
+    # filtered/linked to must agree - a 0 for today is a more honest result
+    # than a non-zero count for some other day.
     today = date.today()
 
-    # Everyone with an attendance row today, validated or not - matches the
-    # main HR dashboard's definition (base/dashboard.py's dashboard_kpi_data)
-    # and the card's own link, which has no attendance_validated filter.
-    present_today = (
-        Attendance.objects.filter(
-            attendance_date=today,
-            employee_id__is_active=True,
-        )
-        .values("employee_id")
-        .distinct()
-        .count()
+    on_leave_ids, full_day_leave_ids = leave_employee_ids(
+        LeaveRequest.objects.filter(
+            employee_id__in=employees,
+            status__in=["approved", "cancel_requested"],
+            start_date__lte=today,
+        ).filter(Q(end_date__gte=today) | Q(end_date__isnull=True, start_date=today)),
+        today,
     )
 
+    # Everyone with an attendance row today, validated or not, except anyone
+    # on a full-day approved leave (counted as on leave) - matches the main
+    # HR dashboard's definition (base/dashboard.py's dashboard_kpi_data) and
+    # the card's own link, which has no attendance_validated filter.
+    present_ids = (
+        set(
+            Attendance.objects.filter(
+                attendance_date=today,
+                employee_id__is_active=True,
+                employee_id__in=employees,
+            ).values_list("employee_id", flat=True)
+        )
+        - full_day_leave_ids
+    )
+    present_today = len(present_ids)
+
+    # Out of the employees expected today: those with a shift, plus anyone
+    # without one who clocked in anyway, less anyone on approved leave
+    # (expected_today_ids, the same rule as the main dashboard).
+    expected_employees = len(
+        expected_today_ids(employees, today, present_ids, on_leave_ids)
+    )
     attendance_rate = (
-        round((present_today / total_employees * 100), 1) if total_employees > 0 else 0
+        round((present_today / expected_employees * 100), 1)
+        if expected_employees > 0
+        else 0
     )
 
     # Not scoped to attendance_validated=False: "On Time" below is
-    # present_today minus late_come, so both sides need the same
+    # present_ids less the late arrivals, so both sides need the same
     # validated+unvalidated scope or the subtraction undercounts lateness
-    # and inflates "On Time".
-    late_come = (
-        AttendanceLateComeEarlyOut.objects.filter(
-            type="late_come",
-            attendance_id__attendance_date=today,
-            employee_id__is_active=True,
+    # and inflates "On Time". Late arrivals and early outs count only for
+    # employees in present_ids, so someone on a full-day leave who clocked
+    # in (counted as on leave, not present) is not late either, and
+    # on time + late = checked in today.
+    def _late_early_ids(kind):
+        return (
+            set(
+                AttendanceLateComeEarlyOut.objects.filter(
+                    type=kind,
+                    attendance_id__attendance_date=today,
+                    employee_id__in=employees,
+                ).values_list("employee_id", flat=True)
+            )
+            & present_ids
         )
-        .values("employee_id")
-        .distinct()
-        .count()
-    )
 
-    early_out = (
-        AttendanceLateComeEarlyOut.objects.filter(
-            type="early_out",
-            attendance_id__attendance_date=today,
-            employee_id__is_active=True,
-        )
-        .values("employee_id")
-        .distinct()
-        .count()
-    )
+    late_ids = _late_early_ids("late_come")
+    late_come = len(late_ids)
+    early_out = len(_late_early_ids("early_out"))
+    on_time = len(present_ids - late_ids)
 
-    on_time = max(0, present_today - late_come)
-
-    # Pending - employees still expected to check in today: reuses the
+    # Not Checked In Today - employees still expected to check in today: reuses the
     # exact "expected to check in" rule the main HR dashboard's KPI and the
     # employee list filter already share (attendance/filters.py::
     # get_expected_to_check_in - active, not already present today, not on
@@ -224,21 +340,25 @@ def attendance_kpi_data(request):
             attendance_validated=True,
             overtime_second__gt=0,
             employee_id__is_active=True,
+            employee_id__in=employees,
         ).count()
     except Exception:
-        pass
+        logger.exception("Pending overtime query failed")
 
     # ids (not just the count) so the dashboard tile can link straight to
     # the Employee list pre-filtered to exactly these people via repeated
     # ?employee_id=<id> params (EmployeeFilter.employee_id, a
     # ModelMultipleChoiceFilter on id) instead of a dedicated page.
     missing_punches_ids = list(
-        _missing_punches_employees(today).values_list("id", flat=True)
+        _missing_punches_employees(today, employee_ids=employees).values_list(
+            "id", flat=True
+        )
     )
 
     return JsonResponse(
         {
             "total_employees": total_employees,
+            "expected_employees": expected_employees,
             "present_today": present_today,
             "attendance_rate": attendance_rate,
             "on_time": on_time,
@@ -254,159 +374,14 @@ def attendance_kpi_data(request):
 
 
 @login_required
-def attendance_weekly_trend(request):
-    """Attendance headcount for the current calendar month.
-
-    Daily bars when span ≤ 14 days; otherwise aggregates by ISO week so the
-    chart stays readable. Always scoped to the current month (first day to
-    last day, via _current_month_bounds()) regardless of any from_date/
-    to_date GET params, so it stays in step with the KPI cards above.
-    """
-    from attendance.models import Attendance
-
-    from_date, to_date = _current_month_bounds()
-    today = date.today()
-    span = (to_date - from_date).days
-
-    counts = {
-        row["attendance_date"]: row["c"]
-        for row in (
-            Attendance.objects.filter(
-                attendance_date__gte=from_date,
-                attendance_date__lte=to_date,
-                employee_id__is_active=True,
-            )
-            # Attendance's default ordering (-attendance_date, employee name,
-            # clock_in) otherwise leaks into the GROUP BY below, splintering
-            # each date into one group per employee instead of one total.
-            .order_by()
-            .values("attendance_date")
-            .annotate(c=Count("employee_id", distinct=True))
-        )
-    }
-
-    period_label = (
-        f"{from_date.strftime('%b %d')} – {to_date.strftime('%b %d, %Y')}"
-        if from_date.year == to_date.year
-        else f"{from_date.strftime('%b %d, %Y')} – {to_date.strftime('%b %d, %Y')}"
-    )
-
-    if span <= 14:
-        days = []
-        d = from_date
-        while d <= to_date:
-            days.append(
-                {
-                    "day": d.strftime("%a"),
-                    "date": d.isoformat(),
-                    "count": counts.get(d, 0),
-                    "is_today": d == today,
-                }
-            )
-            d += timedelta(days=1)
-        return JsonResponse(
-            {
-                "days": days,
-                "aggregate": "daily",
-                "week_start": from_date.isoformat(),
-                "period_label": period_label,
-            }
-        )
-
-    # Weekly aggregation
-    days = []
-    week_start = from_date - timedelta(days=from_date.weekday())  # Monday
-    while week_start <= to_date:
-        week_end = week_start + timedelta(days=6)
-        bucket_total = 0
-        d = max(week_start, from_date)
-        last = min(week_end, to_date)
-        contains_today = d <= today <= last
-        while d <= last:
-            bucket_total += counts.get(d, 0)
-            d += timedelta(days=1)
-        # Use the average daily headcount across the week to keep the y-axis
-        # comparable to daily mode.
-        bucket_days = (last - max(week_start, from_date)).days + 1
-        avg = round(bucket_total / bucket_days) if bucket_days > 0 else 0
-        label_start = max(week_start, from_date).strftime("%b %d")
-        days.append(
-            {
-                "day": label_start,
-                "date": max(week_start, from_date).isoformat(),
-                "count": avg,
-                "is_today": contains_today,
-            }
-        )
-        week_start += timedelta(days=7)
-
-    return JsonResponse(
-        {
-            "days": days,
-            "aggregate": "weekly",
-            "week_start": from_date.isoformat(),
-            "period_label": period_label,
-        }
-    )
-
-
-@login_required
-def attendance_department_breakdown(request):
-    """Attendance broken down by department for the selected date (to_date)."""
-    from attendance.models import Attendance
-    from employee.models import Employee
-
-    _, to_date = _parse_period(request)
-    today = _latest_attendance_date(to_date)
-    departments = []
-
-    try:
-        dept_data = (
-            Attendance.objects.filter(
-                attendance_date=today,
-                employee_id__is_active=True,
-            )
-            # Clear Attendance's default ordering before grouping -- see
-            # attendance_weekly_trend for why it otherwise pollutes GROUP BY.
-            .order_by()
-            .values("employee_id__employee_work_info__department_id__department")
-            .annotate(present=Count("employee_id", distinct=True))
-            .order_by("-present")
-        )
-
-        for item in dept_data:
-            dept = item["employee_id__employee_work_info__department_id__department"]
-            if dept:
-                total_in_dept = Employee.objects.filter(
-                    is_active=True,
-                    employee_work_info__department_id__department=dept,
-                ).count()
-                departments.append(
-                    {
-                        "department": dept,
-                        "present": item["present"],
-                        "total": total_in_dept,
-                        "rate": (
-                            round((item["present"] / total_in_dept * 100), 1)
-                            if total_in_dept > 0
-                            else 0
-                        ),
-                    }
-                )
-    except Exception:
-        pass
-
-    return JsonResponse({"departments": departments, "date": today.isoformat()})
-
-
-@login_required
 def attendance_late_early_data(request):
     """Late come and early out breakdown by department for the current month."""
     from attendance.models import AttendanceLateComeEarlyOut
 
-    month_start, month_end = _current_month_bounds()
+    month_start, month_end = _parse_period(request)
     late_data = []
     early_data = []
+    employees = _scoped_employees(request)
 
     try:
         # Plain row count, not distinct-employee: AttendanceLateComeEarlyOut
@@ -420,6 +395,7 @@ def attendance_late_early_data(request):
                 type="late_come",
                 attendance_id__attendance_date__gte=month_start,
                 attendance_id__attendance_date__lte=month_end,
+                employee_id__in=employees,
             )
             .order_by()
             .values("employee_id__employee_work_info__department_id__department")
@@ -436,6 +412,7 @@ def attendance_late_early_data(request):
                 type="early_out",
                 attendance_id__attendance_date__gte=month_start,
                 attendance_id__attendance_date__lte=month_end,
+                employee_id__in=employees,
             )
             .order_by()
             .values("employee_id__employee_work_info__department_id__department")
@@ -447,7 +424,7 @@ def attendance_late_early_data(request):
             if dept:
                 early_data.append({"department": dept, "count": item["count"]})
     except Exception:
-        pass
+        logger.exception("Late and early query failed")
 
     return JsonResponse(
         {
@@ -456,7 +433,7 @@ def attendance_late_early_data(request):
             "date": month_end.isoformat(),
             "from_date": month_start.isoformat(),
             "to_date": month_end.isoformat(),
-            "month": month_end.strftime("%B %Y"),
+            "month": _period_label(month_start, month_end),
         }
     )
 
@@ -470,6 +447,7 @@ def attendance_overtime_summary(request):
     today = to_date
     first_of_month = from_date
     departments = []
+    employees = _scoped_employees(request)
 
     try:
         data = (
@@ -478,6 +456,7 @@ def attendance_overtime_summary(request):
                 attendance_date__lte=today,
                 attendance_validated=True,
                 overtime_second__gt=0,
+                employee_id__in=employees,
             )
             .order_by()
             .values("employee_id__employee_work_info__department_id__department")
@@ -499,16 +478,26 @@ def attendance_overtime_summary(request):
                         "approved_hours": round(
                             (item["total_approved"] or 0) / 3600, 1
                         ),
+                        "pending_hours": round(
+                            max(
+                                (item["total_ot"] or 0) - (item["total_approved"] or 0),
+                                0,
+                            )
+                            / 3600,
+                            1,
+                        ),
                         "employees": item["count"],
                     }
                 )
     except Exception:
-        pass
+        # Keep the chart empty rather than failing the dashboard, but record
+        # why: an empty chart from a failed query looks like "no overtime".
+        logger.exception("Overtime summary query failed")
 
     return JsonResponse(
         {
             "departments": departments,
-            "month": today.strftime("%B %Y"),
+            "month": _period_label(first_of_month, today),
             "from_date": first_of_month.isoformat(),
             "to_date": today.isoformat(),
         }
@@ -517,280 +506,288 @@ def attendance_overtime_summary(request):
 
 @login_required
 def attendance_hours_distribution(request):
-    """Worked hours vs pending hours by department for the current month."""
-    from attendance.models import Attendance, AttendanceOverTime
+    """Pending hours and employees with pending hours, by department, for the selected period.
 
-    month_start, month_end = _current_month_bounds()
+    Pending hours come from AttendanceOverTime (the "hour account"), which has
+    no attendance_date - it's keyed by its own month/year accounting period,
+    so the months overlapping the period bound it. Counts distinct employees
+    whose pending balance is positive.
+    """
+    from attendance.models import AttendanceOverTime
+
+    month_start, month_end = _parse_period(request)
+    periods = []
+    y, m = month_start.year, month_start.month
+    while (y, m) <= (month_end.year, month_end.month):
+        periods.append((calendar.month_name[m].lower(), str(y)))
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    period_q = Q()
+    for month_name, year in periods:
+        period_q |= Q(month=month_name, year=year)
     departments = []
+    employees = _scoped_employees(request)
 
     try:
-        # Worked hours: Attendance has an attendance_date, so bound directly
-        # to the current month. One grouped query for every department
-        # instead of one query per department.
-        worked_by_dept = {
-            row["employee_id__employee_work_info__department_id__department"]: (
-                row["total"] or 0
+        rows = (
+            AttendanceOverTime.objects.filter(
+                employee_id__is_active=True,
+                employee_id__in=employees,
+                hour_pending_second__gt=0,
             )
-            for row in (
-                Attendance.objects.filter(
-                    employee_id__is_active=True,
-                    attendance_date__gte=month_start,
-                    attendance_date__lte=month_end,
+            .filter(period_q)
+            .order_by()
+            .values(
+                "employee_id__employee_work_info__department_id",
+                "employee_id__employee_work_info__department_id__department",
+            )
+            .annotate(
+                pending_employees=Count("employee_id", distinct=True),
+                pending_total=Sum("hour_pending_second"),
+            )
+            .order_by("-pending_total")
+        )
+        for row in rows:
+            dept = row["employee_id__employee_work_info__department_id__department"]
+            if dept:
+                departments.append(
+                    {
+                        "department_id": row[
+                            "employee_id__employee_work_info__department_id"
+                        ],
+                        "department": dept,
+                        "pending_employees": row["pending_employees"],
+                        "pending_hours": round((row["pending_total"] or 0) / 3600, 1),
+                    }
                 )
-                .order_by()
-                .values("employee_id__employee_work_info__department_id__department")
-                .annotate(total=Sum("at_work_second"))
-            )
-        }
-
-        # Pending hours: AttendanceOverTime (the "hour account") has no
-        # attendance_date - it's keyed by its own month/year accounting
-        # period instead, so that's the field to bound to the current
-        # month rather than attendance_date. filter=Q(...) on the Sum
-        # ignores negative hour_pending_second rows, same as the previous
-        # per-row max(value, 0) clamp before summing.
-        pending_by_dept = {
-            row["employee_id__employee_work_info__department_id__department"]: (
-                row["total"] or 0
-            )
-            for row in (
-                AttendanceOverTime.objects.filter(
-                    employee_id__is_active=True,
-                    month=month_start.strftime("%B").lower(),
-                    year=str(month_start.year),
-                )
-                .order_by()
-                .values("employee_id__employee_work_info__department_id__department")
-                .annotate(
-                    total=Sum(
-                        "hour_pending_second",
-                        filter=Q(hour_pending_second__gt=0),
-                    )
-                )
-            )
-        }
-
-        for dept in set(worked_by_dept) | set(pending_by_dept):
-            if not dept:
-                continue
-            worked_seconds = max(worked_by_dept.get(dept, 0), 0)
-            pending_seconds = max(pending_by_dept.get(dept, 0), 0)
-            if worked_seconds == 0 and pending_seconds == 0:
-                continue
-            departments.append(
-                {
-                    "department": dept,
-                    "worked_hours": round(worked_seconds / 3600, 1),
-                    "pending_hours": round(pending_seconds / 3600, 1),
-                }
-            )
-
-        departments.sort(key=lambda x: x["worked_hours"], reverse=True)
     except Exception:
-        pass
+        logger.exception("Hours distribution query failed")
 
     return JsonResponse({"departments": departments[:10]})
 
 
-@login_required
-def attendance_shift_distribution(request):
-    """Employee distribution by shift type."""
-    from employee.models import Employee
+def _expected_work_days(employees, start, end):
+    """{employee id: [dates]} each employee was expected to work in [start, end].
 
-    shifts = []
-
-    try:
-        data = (
-            Employee.objects.filter(is_active=True)
-            .exclude(employee_work_info__shift_id__isnull=True)
-            .values(
-                "employee_work_info__shift_id",
-                "employee_work_info__shift_id__employee_shift",
-            )
-            .annotate(count=Count("id"))
-            .order_by("-count")
-        )
-
-        for item in data:
-            shift = item["employee_work_info__shift_id__employee_shift"]
-            shift_id = item["employee_work_info__shift_id"]
-            if shift:
-                shifts.append(
-                    {"shift": shift, "shift_id": shift_id, "count": item["count"]}
-                )
-    except Exception:
-        pass
-
-    return JsonResponse({"shifts": shifts})
-
-
-@login_required
-def attendance_absenteeism_trend(request):
-    """Monthly absenteeism rate for the last 6 months.
-
-    "Expected" days excludes weekends, days before an employee's joining
-    date, approved leave, and company-wide holidays -- otherwise every
-    approved leave/holiday gets miscounted as an absence and the rate is
-    structurally overstated regardless of how complete attendance data is.
+    Expected days exclude days before an employee's joining date, approved
+    leave and the employee's days off. For an employee with a shift the days
+    off come from the roster; one without a shift gets Mon-Fri minus the
+    company-wide holidays.
     """
-    from attendance.models import Attendance
+    from base.methods import resolve_days
     from base.models import Holidays
-    from employee.models import Employee
     from leave.methods import holiday_dates_list
     from leave.models import LeaveRequest
 
-    _, to_date = _parse_period(request)
-    today = to_date
-    months = []
+    holiday_dates = set(
+        holiday_dates_list(
+            Holidays.objects.filter(
+                start_date__lte=end,
+                end_date__gte=start,
+                is_specific=False,
+            )
+        )
+    )
+    all_dates = [
+        start + timedelta(days=offset) for offset in range((end - start).days + 1)
+    ]
+    default_dates = [d for d in all_dates if d.weekday() < 5 and d not in holiday_dates]
 
+    leave_ranges = {}
+    for leave in LeaveRequest.objects.filter(
+        status__in=["approved", "cancel_requested"],
+        employee_id__in=employees,
+        start_date__lte=end,
+        end_date__gte=start,
+    ).values("employee_id", "start_date", "end_date"):
+        leave_ranges.setdefault(leave["employee_id"], []).append(
+            (leave["start_date"], leave["end_date"] or leave["start_date"])
+        )
+
+    rows = list(
+        employees.values(
+            "id", "employee_work_info__date_joining", "employee_work_info__shift_id"
+        )
+    )
+    roster = resolve_days(
+        [row["id"] for row in rows if row["employee_work_info__shift_id"]], start, end
+    )
+    expected = {}
+    for row in rows:
+        emp_id = row["id"]
+        join_date = row["employee_work_info__date_joining"]
+        if row["employee_work_info__shift_id"]:
+            holidays, week_offs = roster.off_sets(emp_id)
+            scheduled = [
+                d for d in all_dates if d not in holidays and d not in week_offs
+            ]
+        else:
+            scheduled = default_dates
+        ranges = leave_ranges.get(emp_id, ())
+        expected[emp_id] = [
+            d
+            for d in scheduled
+            if (not join_date or d >= join_date)
+            and not any(first <= d <= last for first, last in ranges)
+        ]
+    return expected
+
+
+def _half_day_leave_days(employees, start, end):
+    """
+    {employee id: {dates}} in [start, end] that are only half a day of an
+    approved leave (half_day_leave_q): the first or last day of a leave
+    split into halves.
+    """
+    from leave.models import LeaveRequest
+
+    halves = ("first_half", "second_half")
+    days = {}
+    for leave in LeaveRequest.objects.filter(
+        status__in=["approved", "cancel_requested"],
+        employee_id__in=employees,
+        start_date__lte=end,
+    ).filter(Q(end_date__gte=start) | Q(end_date__isnull=True, start_date__gte=start)):
+        last = leave.end_date or leave.start_date
+        for day, breakdown in (
+            (leave.start_date, leave.start_date_breakdown),
+            (last, leave.end_date_breakdown),
+        ):
+            if breakdown in halves and start <= day <= end:
+                days.setdefault(leave.employee_id_id, set()).add(day)
+    return days
+
+
+def _group_attendance_stats(request, group_field):
+    """Expected vs. attended employee-days per group, current month so far.
+
+    `group_field` is an Employee lookup (department / shift / work type name).
+    "Expected" days are as in _expected_attendance_days. Only attendance on
+    an expected day counts as present (as top absentees): a day worked on a
+    weekend, a holiday or a leave day doesn't make up for a weekday missed.
+    A half-day leave day is expected when the employee came in for the other
+    half, as on the Daily Attendance Rate chart, and not counted otherwise.
+    Returns {group: {"expected": int, "absent": int}} for groups with at
+    least one expected day.
+    """
+    from attendance.models import Attendance
+
+    month_start, month_end = _parse_period(request)
+    month_end = min(month_end, date.today())
+
+    employees = _scoped_employees(request)
+    rows = list(employees.values("id", group_field))
+    if not rows:
+        return {}
+    expected_days = _expected_attendance_days(employees, month_start, month_end)
+
+    attended = {}
+    for row in Attendance.objects.filter(
+        attendance_date__gte=month_start,
+        attendance_date__lte=month_end,
+        employee_id__is_active=True,
+        employee_id__in=employees,
+    ).values("employee_id", "attendance_date"):
+        attended.setdefault(row["employee_id"], set()).add(row["attendance_date"])
+    half_days = _half_day_leave_days(employees, month_start, month_end)
+
+    stats = {}
+    for emp in rows:
+        group = emp[group_field]
+        if not group:
+            continue
+        present = attended.get(emp["id"], set())
+        expected = set(expected_days.get(emp["id"], ())) | (
+            present & half_days.get(emp["id"], set())
+        )
+        absent = sum(1 for d in expected if d not in present)
+        bucket = stats.setdefault(group, {"expected": 0, "absent": 0})
+        bucket["expected"] += len(expected)
+        bucket["absent"] += absent
+
+    return {g: v for g, v in stats.items() if v["expected"] > 0}
+
+
+def _group_rate_payload(request, stats, label_key, rate_of):
+    month_start, month_end = _parse_period(request)
+    # The period counted, as in _group_attendance_stats: up to today.
+    month_end = max(month_start, min(month_end, date.today()))
+    items = []
+    for group, v in stats.items():
+        absent_pct = round(v["absent"] / v["expected"] * 100, 1)
+        items.append(
+            {
+                label_key: group,
+                "rate": rate_of(absent_pct),
+                "absent_days": v["absent"],
+                "present_days": v["expected"] - v["absent"],
+                "expected_days": v["expected"],
+            }
+        )
+    return items, {
+        "month": _period_label(month_start, month_end),
+        "from_date": month_start.isoformat(),
+        "to_date": month_end.isoformat(),
+    }
+
+
+ATTENDANCE_DIMENSIONS = {
+    "shift": "employee_work_info__shift_id__employee_shift",
+    "department": "employee_work_info__department_id__department",
+    "work_type": "employee_work_info__work_type_id__work_type",
+}
+
+
+ATTENDANCE_DIMENSION_MODELS = {
+    "shift": (EmployeeShift, "employee_shift"),
+    "department": (Department, "department"),
+    "work_type": (WorkType, "work_type"),
+}
+
+
+def _rate_by_dimension(request, rate_of):
+    """Shared body of the Attendance % / Absence % endpoints.
+
+    Both use _group_attendance_stats, so date scope, leave / holiday
+    handling and employee scoping are identical. `rate_of` maps the absence
+    percentage to the rate being charted; groups are returned highest first.
+    """
+    dimension = request.GET.get("dimension", "shift")
+    group_field = ATTENDANCE_DIMENSIONS.get(dimension)
+    if group_field is None:
+        return JsonResponse({"error": "invalid dimension"}, status=400)
+
+    items = []
+    meta = {}
     try:
-        current_month_start = today.replace(day=1)
-
-        # Trailing-6-month window bounds, so holidays/leaves/employees are
-        # each fetched once instead of once per month.
-        year = current_month_start.year
-        month = current_month_start.month - 5
-        while month <= 0:
-            month += 12
-            year -= 1
-        window_start = date(year, month, 1)
-
-        employees = list(
-            Employee.objects.filter(is_active=True).values(
-                "id", "employee_work_info__date_joining"
-            )
+        stats = _group_attendance_stats(request, group_field)
+        items, meta = _group_rate_payload(request, stats, "label", rate_of)
+        items.sort(key=lambda x: x["rate"], reverse=True)
+        # Ids let the chart redirect to the attendance list filtered on the group.
+        model, name_field = ATTENDANCE_DIMENSION_MODELS[dimension]
+        ids = dict(
+            model.objects.filter(
+                **{f"{name_field}__in": [i["label"] for i in items]}
+            ).values_list(name_field, "id")
         )
-
-        holiday_dates = set(
-            holiday_dates_list(
-                Holidays.objects.filter(
-                    start_date__lte=today,
-                    end_date__gte=window_start,
-                    is_specific=False,
-                )
-            )
-        )
-
-        leaves_by_employee = {}
-        for leave in LeaveRequest.objects.filter(
-            status="approved",
-            start_date__lte=today,
-            end_date__gte=window_start,
-        ).values("employee_id", "start_date", "end_date"):
-            leaves_by_employee.setdefault(leave["employee_id"], []).append(
-                (leave["start_date"], leave["end_date"] or leave["start_date"])
-            )
-
-        for i in range(5, -1, -1):
-            # Step back i full months using year/month arithmetic (no day drift)
-            year = current_month_start.year
-            month = current_month_start.month - i
-            while month <= 0:
-                month += 12
-                year -= 1
-            month_start = date(year, month, 1)
-            if month == 12:
-                month_end = date(year + 1, 1, 1) - timedelta(days=1)
-            else:
-                month_end = date(year, month + 1, 1) - timedelta(days=1)
-            month_end = min(month_end, today)
-
-            # Working days (Mon-Fri, non-holiday) in the month
-            working_dates = []
-            d = month_start
-            while d <= month_end:
-                if d.weekday() < 5 and d not in holiday_dates:
-                    working_dates.append(d)
-                d += timedelta(days=1)
-
-            if not working_dates or not employees:
-                months.append({"month": month_start.strftime("%b %Y"), "rate": 0})
-                continue
-
-            # Expected days: each employee's working days in the month,
-            # minus days before they joined and days covered by approved leave.
-            expected_days = 0
-            for emp in employees:
-                join_date = emp["employee_work_info__date_joining"]
-                emp_leaves = leaves_by_employee.get(emp["id"], [])
-                for d in working_dates:
-                    if join_date and d < join_date:
-                        continue
-                    if any(start <= d <= end for start, end in emp_leaves):
-                        continue
-                    expected_days += 1
-
-            # Count unique employee-days with attendance
-            present_days = (
-                Attendance.objects.filter(
-                    attendance_date__gte=month_start,
-                    attendance_date__lte=month_end,
-                    employee_id__is_active=True,
-                )
-                .values("employee_id", "attendance_date")
-                .distinct()
-                .count()
-            )
-
-            absent_days = max(0, expected_days - present_days)
-            absenteeism_rate = (
-                round((absent_days / expected_days * 100), 1) if expected_days else 0
-            )
-
-            months.append(
-                {
-                    "month": month_start.strftime("%b %Y"),
-                    "rate": absenteeism_rate,
-                    "absent_days": absent_days,
-                    "expected_days": expected_days,
-                }
-            )
+        for item in items:
+            item["id"] = ids.get(item["label"])
     except Exception:
-        months = [{"month": f"M{i+1}", "rate": 0} for i in range(6)]
-
-    return JsonResponse({"months": months})
+        logger.exception("Attendance rate by %s query failed", dimension)
+    return JsonResponse({"dimension": dimension, "items": items, **meta})
 
 
 @login_required
-def attendance_work_type_distribution(request):
-    """Employee distribution by work type (remote, on-site, hybrid, etc.)."""
-    from employee.models import Employee
+def attendance_percentage_by_dimension(request):
+    """Attendance rate (%) for the current month, grouped by ?dimension=
+    (shift | department | work_type; default shift)."""
+    return _rate_by_dimension(request, lambda pct: round(100 - pct, 1))
 
-    work_types = []
 
-    try:
-        data = (
-            Employee.objects.filter(is_active=True)
-            .exclude(employee_work_info__work_type_id__isnull=True)
-            .values(
-                "employee_work_info__work_type_id",
-                "employee_work_info__work_type_id__work_type",
-            )
-            .annotate(count=Count("id"))
-            .order_by("-count")
-        )
-
-        for item in data:
-            wt = item["employee_work_info__work_type_id__work_type"]
-            wt_id = item["employee_work_info__work_type_id"]
-            if wt:
-                work_types.append(
-                    {"work_type": wt, "work_type_id": wt_id, "count": item["count"]}
-                )
-
-        # Count employees with no work type assigned
-        no_wt = Employee.objects.filter(
-            is_active=True,
-            employee_work_info__work_type_id__isnull=True,
-        ).count()
-        if no_wt > 0:
-            work_types.append(
-                {"work_type": _("Not Assigned"), "work_type_id": None, "count": no_wt}
-            )
-    except Exception:
-        pass
-
-    return JsonResponse({"work_types": work_types})
+@login_required
+def absence_percentage_by_dimension(request):
+    """Absence rate (%) for the current month, grouped by ?dimension=
+    (shift | department | work_type; default shift)."""
+    return _rate_by_dimension(request, lambda pct: pct)
 
 
 @login_required
@@ -802,6 +799,7 @@ def attendance_avg_working_hours(request):
     today = to_date
     first_of_month = from_date
     departments = []
+    employees = _scoped_employees(request)
 
     try:
         data = (
@@ -809,6 +807,7 @@ def attendance_avg_working_hours(request):
                 attendance_date__gte=first_of_month,
                 attendance_date__lte=today,
                 at_work_second__gt=0,
+                employee_id__in=employees,
             )
             .order_by()
             .values("employee_id__employee_work_info__department_id__department")
@@ -839,12 +838,12 @@ def attendance_avg_working_hours(request):
 
         departments.sort(key=lambda x: x["avg_hours_per_day"], reverse=True)
     except Exception:
-        pass
+        logger.exception("Average working hours query failed")
 
     return JsonResponse(
         {
             "departments": departments[:10],
-            "month": today.strftime("%B %Y"),
+            "month": _period_label(first_of_month, today),
             "from_date": first_of_month.isoformat(),
             "to_date": today.isoformat(),
         }
@@ -855,40 +854,29 @@ def attendance_avg_working_hours(request):
 def attendance_top_absentees(request):
     """Top 10 employees with most absences in the current month."""
     from attendance.models import Attendance
-    from employee.models import Employee
 
     from_date, to_date = _parse_period(request)
-    today = to_date
+    today = min(to_date, date.today())
     first_of_month = from_date
     absentees = []
 
     try:
-        # Count working days so far this month
-        working_days = 0
-        d = first_of_month
-        while d <= today:
-            if d.weekday() < 5:
-                working_days += 1
-            d += timedelta(days=1)
-
-        if working_days == 0:
-            return JsonResponse({"absentees": []})
-
-        employees = Employee.objects.filter(is_active=True)
+        employees = _scoped_employees(request)
+        expected_days = _expected_attendance_days(employees, first_of_month, today)
+        attended = {}
+        for row in Attendance.objects.filter(
+            employee_id__in=employees,
+            attendance_date__gte=first_of_month,
+            attendance_date__lte=today,
+        ).values("employee_id", "attendance_date"):
+            attended.setdefault(row["employee_id"], set()).add(row["attendance_date"])
 
         for emp in employees:
-            present_days = (
-                Attendance.objects.filter(
-                    employee_id=emp,
-                    attendance_date__gte=first_of_month,
-                    attendance_date__lte=today,
-                )
-                .values("attendance_date")
-                .distinct()
-                .count()
-            )
-
-            absent_days = max(0, working_days - present_days)
+            expected = expected_days.get(emp.id, [])
+            if not expected:
+                continue
+            present_days = sum(1 for d in expected if d in attended.get(emp.id, ()))
+            absent_days = len(expected) - present_days
             if absent_days > 0:
                 absentees.append(
                     {
@@ -897,91 +885,198 @@ def attendance_top_absentees(request):
                         "avatar": emp.get_avatar(),
                         "absent_days": absent_days,
                         "present_days": present_days,
-                        "total_days": working_days,
-                        "rate": round((absent_days / working_days * 100), 1),
+                        "total_days": len(expected),
+                        "rate": round((absent_days / len(expected) * 100), 1),
                     }
                 )
 
         absentees.sort(key=lambda x: x["absent_days"], reverse=True)
     except Exception:
-        pass
+        logger.exception("Top absentees query failed")
 
     return JsonResponse(
         {
             "absentees": absentees[:10],
-            "month": today.strftime("%B %Y"),
+            "month": _period_label(first_of_month, today),
+        }
+    )
+
+
+def _frequent_late_early(request, kind):
+    """
+    Top 10 employees with the most days recorded as `kind` ("late_come" or
+    "early_out") in the selected period, with the days they attended.
+    """
+    from attendance.models import Attendance, AttendanceLateComeEarlyOut
+
+    from_date, to_date = _parse_period(request)
+    today = min(to_date, date.today())
+    rows = []
+
+    try:
+        employees = _scoped_employees(request)
+        flagged = dict(
+            AttendanceLateComeEarlyOut.objects.filter(
+                type=kind,
+                employee_id__in=employees,
+                # As the Late Come / Early Out list, which each name opens.
+                attendance_id__shift_id__isnull=False,
+                attendance_id__attendance_date__gte=from_date,
+                attendance_id__attendance_date__lte=today,
+            )
+            .order_by()
+            .values("employee_id")
+            .annotate(days=Count("attendance_id", distinct=True))
+            .values_list("employee_id", "days")
+        )
+        attended = dict(
+            Attendance.objects.filter(
+                employee_id__in=list(flagged),
+                attendance_date__gte=from_date,
+                attendance_date__lte=today,
+            )
+            .order_by()
+            .values("employee_id")
+            .annotate(days=Count("id"))
+            .values_list("employee_id", "days")
+        )
+        for emp in employees.filter(id__in=list(flagged)):
+            days = flagged[emp.id]
+            attended_days = max(attended.get(emp.id, 0), days)
+            rows.append(
+                {
+                    "id": emp.id,
+                    "name": emp.get_full_name(),
+                    "avatar": emp.get_avatar(),
+                    "days": days,
+                    "attended_days": attended_days,
+                    "rate": round(days / attended_days * 100, 1),
+                }
+            )
+        rows.sort(key=lambda x: (-x["days"], -x["rate"], x["name"]))
+    except Exception:
+        # An empty list from a failed query would read as "nobody late".
+        logger.exception("Frequent %s query failed", kind)
+
+    return JsonResponse(
+        {
+            "employees": rows[:10],
+            "month": _period_label(from_date, today),
+            "from_date": from_date.isoformat(),
+            "to_date": today.isoformat(),
         }
     )
 
 
 @login_required
-def attendance_clockin_distribution(request):
-    """Distribution of clock-in times for today (or latest day with records)."""
-    from attendance.models import Attendance
+def attendance_frequent_late(request):
+    """Top 10 employees with the most late arrivals in the period."""
+    return _frequent_late_early(request, "late_come")
 
-    from_date, to_date = _parse_period(request)
-    target_date = _latest_attendance_date(to_date)
-    buckets = {}
-    try:
-        qs = Attendance.objects.filter(
-            attendance_date=target_date, attendance_clock_in__isnull=False
-        )
-        for att in qs:
-            hour = att.attendance_clock_in.hour
-            label = f"{hour:02d}:00"
-            buckets[label] = buckets.get(label, 0) + 1
-    except Exception:
-        pass
-    sorted_buckets = sorted(buckets.items())
-    return JsonResponse(
-        {
-            "hours": [b[0] for b in sorted_buckets],
-            "counts": [b[1] for b in sorted_buckets],
-            "date": target_date.isoformat(),
-        }
-    )
+
+@login_required
+def attendance_frequent_early(request):
+    """Top 10 employees with the most early departures in the period."""
+    return _frequent_late_early(request, "early_out")
+
+
+def _daily_present_expected(employees, start, end):
+    """
+    {date: (present, expected)} employee counts for each day in [start, end],
+    by the "Checked In Today" card's rule, so today's rate matches the card:
+
+    - present: employees with attendance that day, less anyone on a full-day
+      approved leave (as attendance.filters.get_checked_in_on);
+    - expected: employees with a shift, on their working days
+      (_expected_work_days: no weekends, holidays, leave or days before
+      joining), plus whoever is present anyway (someone without a shift who
+      clocked in, the other half of a half-day leave, a Saturday), so the
+      rate never goes over 100%.
+    """
+    from attendance.models import Attendance
+    from leave.models import LeaveRequest
+
+    halves = ("first_half", "second_half")
+    full_day_leave = {}
+    for leave in LeaveRequest.objects.filter(
+        status__in=["approved", "cancel_requested"],
+        employee_id__in=employees,
+        start_date__lte=end,
+    ).filter(Q(end_date__gte=start) | Q(end_date__isnull=True, start_date__gte=start)):
+        first, last = leave.start_date, leave.end_date or leave.start_date
+        d = max(first, start)
+        while d <= min(last, end):
+            half = (d == first and leave.start_date_breakdown in halves) or (
+                d == last and leave.end_date_breakdown in halves
+            )
+            if not half:
+                full_day_leave.setdefault(d, set()).add(leave.employee_id_id)
+            d += timedelta(days=1)
+
+    present = {}
+    for row in Attendance.objects.filter(
+        attendance_date__gte=start,
+        attendance_date__lte=end,
+        employee_id__in=employees,
+    ).values("employee_id", "attendance_date"):
+        d = row["attendance_date"]
+        if row["employee_id"] not in full_day_leave.get(d, ()):
+            present.setdefault(d, set()).add(row["employee_id"])
+
+    expected = {}
+    with_shift = employees.filter(employee_work_info__shift_id__isnull=False)
+    for emp_id, dates in _expected_work_days(with_shift, start, end).items():
+        for d in dates:
+            expected.setdefault(d, set()).add(emp_id)
+
+    counts = {}
+    d = start
+    while d <= end:
+        here = present.get(d, set())
+        counts[d] = (len(here), len(expected.get(d, set()) | here))
+        d += timedelta(days=1)
+    return counts
 
 
 @login_required
 def attendance_calendar_heatmap(request):
     """Attendance rate per day (or per ISO week for longer ranges).
 
-    For ≤ 31 days the chart shows one bar per day. Beyond that, daily bars
-    cram together — so we aggregate to one bar per ISO week and use the
-    week's average rate.
-    """
-    from attendance.models import Attendance
+    The rate is present / expected, as in _daily_present_expected. A day
+    when nobody was expected (a weekend, a holiday, a day still to come) has
+    no rate (null) rather than 0%.
 
+    For ≤ 31 days the chart shows one bar per day. Beyond that, daily bars
+    cram together — so we aggregate to one bar per ISO week: the week's
+    present / expected employee-days.
+    """
     from_date, to_date = _parse_period(request)
     span = (to_date - from_date).days
     days = []
     aggregate = "daily"
-    try:
-        from employee.models import Employee
 
-        total = Employee.objects.filter(is_active=True).count()
-        counts = {
-            row["attendance_date"]: row["c"]
-            for row in (
-                Attendance.objects.filter(
-                    attendance_date__gte=from_date,
-                    attendance_date__lte=to_date,
-                    employee_id__is_active=True,
-                )
-                .order_by()
-                .values("attendance_date")
-                .annotate(c=Count("employee_id", distinct=True))
-            )
-        }
+    def rate_of(present, expected):
+        return round(present / expected * 100, 1) if expected else None
+
+    try:
+        employees = _scoped_employees(request)
+        # Nobody has attended a day still to come.
+        last = min(to_date, date.today())
+        counts = (
+            _daily_present_expected(employees, from_date, last)
+            if from_date <= last
+            else {}
+        )
 
         if span <= 31:
             d = from_date
             while d <= to_date:
-                c = counts.get(d, 0)
-                rate = round((c / total * 100), 1) if total > 0 else 0
+                c, expected = counts.get(d, (0, 0))
                 days.append(
                     {
                         "date": d.isoformat(),
+                        "from_date": d.isoformat(),
+                        "to_date": d.isoformat(),
                         "day": d.strftime("%a"),
                         "dom": d.day,
                         "label": (
@@ -990,42 +1085,42 @@ def attendance_calendar_heatmap(request):
                             else d.day
                         ),
                         "count": c,
-                        "rate": rate,
+                        "expected": expected,
+                        "rate": rate_of(c, expected),
                     }
                 )
                 d += timedelta(days=1)
         else:
             aggregate = "weekly"
-            week_start = from_date - timedelta(days=from_date.weekday())  # Monday
+            week_start = _calendar_week_start(from_date)
             while week_start <= to_date:
                 week_end = week_start + timedelta(days=6)
                 actual_start = max(week_start, from_date)
                 actual_end = min(week_end, to_date)
-                rates = []
-                bucket_total = 0
+                present_days = expected_days = 0
                 d = actual_start
                 while d <= actual_end:
-                    c = counts.get(d, 0)
-                    bucket_total += c
-                    if total > 0:
-                        rates.append((c / total) * 100)
+                    c, expected = counts.get(d, (0, 0))
+                    present_days += c
+                    expected_days += expected
                     d += timedelta(days=1)
-                avg_rate = round(sum(rates) / len(rates), 1) if rates else 0
-                bucket_days = (actual_end - actual_start).days + 1
-                avg_count = round(bucket_total / bucket_days) if bucket_days > 0 else 0
                 days.append(
                     {
                         "date": actual_start.isoformat(),
+                        "from_date": actual_start.isoformat(),
+                        "to_date": actual_end.isoformat(),
                         "day": actual_start.strftime("%b %d"),
                         "dom": actual_start.day,
                         "label": actual_start.strftime("%b %d"),
-                        "count": avg_count,
-                        "rate": avg_rate,
+                        "count": present_days,
+                        "expected": expected_days,
+                        "rate": rate_of(present_days, expected_days),
                     }
                 )
                 week_start += timedelta(days=7)
     except Exception:
-        pass
+        # An empty chart from a failed query would read as "no attendance".
+        logger.exception("Daily attendance rate query failed")
 
     if from_date.year == to_date.year and from_date.month == to_date.month:
         period_label = from_date.strftime("%B %Y")
@@ -1058,7 +1153,7 @@ def attendance_overview(request):
     """
     from attendance.models import Attendance, AttendanceLateComeEarlyOut
 
-    month_start, month_end = _current_month_bounds()
+    month_start, month_end = _parse_period(request)
 
     labels = []
     on_time_series = []
@@ -1067,6 +1162,7 @@ def attendance_overview(request):
 
     try:
         dept_field = "employee_id__employee_work_info__department_id__department"
+        employees = _scoped_employees(request)
 
         present_by_dept = {
             row[dept_field]: row["c"]
@@ -1075,6 +1171,7 @@ def attendance_overview(request):
                     attendance_date__gte=month_start,
                     attendance_date__lte=month_end,
                     employee_id__is_active=True,
+                    employee_id__in=employees,
                 )
                 .order_by()
                 .values(dept_field)
@@ -1089,6 +1186,7 @@ def attendance_overview(request):
                     attendance_id__attendance_date__gte=month_start,
                     attendance_id__attendance_date__lte=month_end,
                     employee_id__is_active=True,
+                    employee_id__in=employees,
                 )
                 .order_by()
                 .values(dept_field)
@@ -1103,6 +1201,7 @@ def attendance_overview(request):
                     attendance_id__attendance_date__gte=month_start,
                     attendance_id__attendance_date__lte=month_end,
                     employee_id__is_active=True,
+                    employee_id__in=employees,
                 )
                 .order_by()
                 .values(dept_field)
@@ -1122,7 +1221,7 @@ def attendance_overview(request):
             late_series.append(late_count)
             early_series.append(early_count)
     except Exception:
-        pass
+        logger.exception("Attendance overview query failed")
 
     data_set = [
         {"label": _("On Time"), "data": on_time_series},
@@ -1136,6 +1235,6 @@ def attendance_overview(request):
             "date": month_end.isoformat(),
             "from_date": month_start.isoformat(),
             "to_date": month_end.isoformat(),
-            "month": month_end.strftime("%B %Y"),
+            "month": _period_label(month_start, month_end),
         }
     )

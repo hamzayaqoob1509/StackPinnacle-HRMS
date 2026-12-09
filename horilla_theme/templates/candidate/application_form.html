@@ -9,6 +9,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link href="{% static 'horilla_theme/assets/css/tailwind.css' %}" rel="stylesheet">
+    {# Same theme as the open-recruitments page: its light/dark choice is kept in localStorage (public page, no login), falling back to a signed-in user's saved theme. Applied before first paint. #}
+    <script>
+        (function () {
+            var stored = null;
+            try { stored = localStorage.getItem("horilla-public-theme"); } catch (e) {}
+            var dark = stored ? stored === "dark" : {% if request.session.theme == 'dark' %}true{% else %}false{% endif %};
+            document.documentElement.classList.toggle("dark", dark);
+            window.__horillaPublicDark = dark;
+        })();
+    </script>
     <title>{% trans "Application Form" %}{% if recruitment %} - {{ recruitment.title }}{% endif %}</title>
     <link
         rel="apple-touch-icon"
@@ -36,6 +46,10 @@
         rel="stylesheet"
         href="/static/horilla_theme/assets/css/global.css"
     />
+    <link
+        rel="stylesheet"
+        href="/static/horilla_theme/assets/css/dark.css?v=53"
+    >
     <link
         rel="stylesheet"
         href="/static/horilla_theme/assets/css/v1_styles.css"
@@ -130,7 +144,8 @@
         .select2-container--open .select2-selection {
             border-color: {{ theme_obj.primary_600|default:"#E54F38" }} !important;
         }
-        #id_gender {
+        #id_gender,
+        #id_referral_source {
             width: 100%;
             padding: 0.625rem 1rem 0.625rem 2.5rem;
             border: 1px solid {{ theme_obj.secondary_200|default:"#e2e8f0" }};
@@ -139,21 +154,49 @@
             background-color: #fff;
             transition: border-color .2s;
         }
+        body.dark #id_gender,
+        body.dark #id_referral_source {
+            background-color: #1a1a1a;
+            color: #dfdfdf;
+            border-color: #555555;
+        }
+        body.dark .oh-select-2,
+        body.dark .select2-container--default .select2-selection--single {
+            background-color: #1a1a1a !important;
+            border-color: #555555 !important;
+        }
+        body.dark .select2-container--default .select2-selection--single .select2-selection__rendered {
+            color: #dfdfdf;
+        }
         #id_gender:focus,
-        #id_gender:focus-visible {
+        #id_gender:focus-visible,
+        #id_referral_source:focus,
+        #id_referral_source:focus-visible {
             outline: none;
             border-color: {{ theme_obj.primary_600|default:"#E54F38" }};
         }
     </style>
+    {% trans "Choose or Drop a File Here" as hz_drop_single %}
+    {% trans "Choose or Drop Files Here" as hz_drop_multiple %}
+    {% trans "Remove" as hz_drop_remove %}
+    <script>
+        window.HZ_FILE_DROP_I18N = {
+            single: "{{ hz_drop_single|escapejs }}",
+            multiple: "{{ hz_drop_multiple|escapejs }}",
+            remove: "{{ hz_drop_remove|escapejs }}"
+        };
+    </script>
+    <script src="/static/horilla_theme/assets/js/file_dropzone.js?v=1" defer></script>
 </head>
 
 <script src="{% static '/jquery/ajax.js' %}"></script>
 <script src="{% static '/jquery/jquery.min.js' %}"></script>
 <body class="bg-secondary-50 font-['Plus_Jakarta_Sans',_sans-serif]">
+    <script>document.body.classList.toggle("dark", !!window.__horillaPublicDark);</script>
 
     <!-- Top bar -->
     <header class="bg-white border-b border-secondary-200">
-        <div class="max-w-7xl mx-auto px-6 sm:px-10 lg:px-16 py-5 flex items-center gap-3">
+        <div class="{% if resume %}max-w-[1580px]{% else %}max-w-7xl{% endif %} mx-auto px-6 sm:px-10 lg:px-16 py-5 flex items-center gap-3">
             <a
                 href="{% url 'open-recruitments' %}"
                 class="me-1 w-9 h-9 flex items-center justify-center rounded-full text-dark-200 hover:bg-secondary-100 [transition:.2s]"
@@ -176,8 +219,51 @@
                     {% trans "Open positions across our teams" %}
                 </p>
             </div>
+            <button
+                type="button"
+                id="publicThemeToggle"
+                class="ml-auto w-10 h-10 shrink-0 rounded-full bg-primary-100 text-primary-600 hover:bg-primary-600 hover:text-white flex items-center justify-center [transition:.2s]"
+                title="{% trans 'Switch between light and dark mode' %}"
+                aria-label="{% trans 'Toggle theme' %}"
+                data-session-theme="{{ request.session.theme|default:'light' }}"
+                data-authenticated="{% if request.user.is_authenticated %}1{% else %}0{% endif %}"
+            >
+                <i class="fa-solid fa-moon" data-theme-icon></i>
+            </button>
         </div>
     </header>
+    <script>
+        (function () {
+            var btn = document.getElementById("publicThemeToggle");
+            if (!btn) return;
+            var icon = btn.querySelector("[data-theme-icon]");
+            function paint(dark) {
+                var root = document.documentElement;
+                root.classList.add("theme-switching");
+                root.classList.toggle("dark", dark);
+                document.body.classList.toggle("dark", dark);
+                void root.offsetWidth;
+                requestAnimationFrame(function () { requestAnimationFrame(function () { root.classList.remove("theme-switching"); }); });
+                if (icon) {
+                    icon.classList.toggle("fa-moon", !dark);
+                    icon.classList.toggle("fa-lightbulb", dark);
+                }
+                btn.setAttribute("aria-pressed", dark ? "true" : "false");
+            }
+            paint(document.documentElement.classList.contains("dark"));
+            btn.addEventListener("click", function () {
+                var dark = !document.documentElement.classList.contains("dark");
+                paint(dark);
+                try { localStorage.setItem("horilla-public-theme", dark ? "dark" : "light"); } catch (e) {}
+                if (btn.dataset.authenticated === "1" && (btn.dataset.sessionTheme === "dark") !== dark) {
+                    fetch("{% url 'toggle_theme' %}", {
+                        method: "POST",
+                        headers: { "X-CSRFToken": "{{ csrf_token }}", "X-Requested-With": "XMLHttpRequest" },
+                    }).then(function (r) { if (r.status === 204) btn.dataset.sessionTheme = dark ? "dark" : "light"; }).catch(function () {});
+                }
+            });
+        })();
+    </script>
 
     {% if messages %}
         <div class="oh-alert-container">
@@ -189,7 +275,7 @@
         </div>
     {% endif %}
 
-    <main class="max-w-7xl mx-auto px-6 sm:px-10 lg:px-16 py-8">
+    <main class="{% if resume %}max-w-[1580px]{% else %}max-w-7xl{% endif %} mx-auto px-6 sm:px-10 lg:px-16 py-8">
         <!-- Page heading -->
         <div class="mb-8">
             <h2 class="text-3xl font-extrabold">{% trans "Application Form" %}</h2>
@@ -208,9 +294,9 @@
             {% endif %}
         </div>
 
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div class="grid grid-cols-1 {% if resume %}lg:grid-cols-[repeat(15,minmax(0,1fr))]{% else %}lg:grid-cols-12{% endif %} gap-6 items-start">
             <!-- Left: resume preview or job description -->
-            <div class="lg:col-span-4 lg:sticky lg:top-8 bg-white border border-secondary-200 rounded-2xl p-6">
+            <div class="{% if resume %}lg:col-span-7{% else %}lg:col-span-4{% endif %} lg:sticky lg:top-8 bg-white border border-secondary-200 rounded-2xl p-6">
                 <div>
                     {% if resume %}
                         <div class="sticky">
@@ -271,7 +357,7 @@
                             <div class="relative">
                                 <i class="fa-solid fa-phone absolute left-3 top-0 bottom-0 m-auto flex items-center text-dark-100 text-sm"></i>
                                 <input
-                                    type="text" id="mobile" name="mobile"
+                                    type="text" id="mobile" name="mobile" required
                                     placeholder="{% trans 'e.g. +1 245 999 999' %}"
                                     value="{{ form.mobile.value|default:'' }}"
                                     class="w-full ps-9 pe-4 py-2.5 border border-secondary-200 rounded-lg text-sm placeholder:text-dark-100 focus-visible:outline-0 focus:border-primary-600 [transition:.2s]"
@@ -428,8 +514,32 @@
                             {{form.zip.errors}}
                         </div>
                     </div>
+
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                            <label class="required-star block text-sm font-medium mb-1.5" for="id_referral_source">{% trans "How Did You Hear About Us?" %}</label>
+                            <div class="relative">
+                                <i class="fa-solid fa-bullhorn absolute left-3 top-0 bottom-0 m-auto flex items-center text-dark-100 text-sm z-10 pointer-events-none"></i>
+                                {{form.referral_source}}
+                            </div>
+                            {{form.referral_source.errors}}
+                        </div>
+                        <div id="referral_source_other_wrap" class="hidden">
+                            <label class="required-star block text-sm font-medium mb-1.5" for="referral_source_other">{% trans "Please Specify" %}</label>
+                            <div class="relative">
+                                <i class="fa-solid fa-pen absolute left-3 top-0 bottom-0 m-auto flex items-center text-dark-100 text-sm"></i>
+                                <input
+                                    type="text" id="referral_source_other" name="referral_source_other"
+                                    placeholder="{% trans 'Tell us how you heard about us' %}"
+                                    value="{{ form.referral_source_other.value|default:'' }}"
+                                    class="w-full ps-9 pe-4 py-2.5 border border-secondary-200 rounded-lg text-sm placeholder:text-dark-100 focus-visible:outline-0 focus:border-primary-600 [transition:.2s]"
+                                >
+                            </div>
+                            {{form.referral_source_other.errors}}
+                        </div>
+                    </div>
                 </div>
-                <div class="sticky bottom-0 bg-white border-t border-secondary-200 rounded-b-2xl px-6 py-4">
+                <div class="sticky bottom-0 z-10 bg-white border-t border-secondary-200 rounded-b-2xl px-6 py-4">
                     <button type="submit"
                         class="w-full flex items-center justify-center gap-2 px-6 py-3 bg-primary-600 text-white rounded-lg text-sm font-semibold hover:bg-primary-800 [transition:.2s]">
                         <i class="fa-solid fa-check"></i>
@@ -571,6 +681,31 @@
             setTimeout(function () {
                 $(".oh-select").select2();
             }, 100);
+
+            function syncRequiredStars() {
+              $("form label.block.text-sm").each(function () {
+                var $control = $(this).parent().find("input:not([type=file]), select, textarea").first();
+                if ($control.length) {
+                  $(this).toggleClass("required-star", $control.prop("required"));
+                }
+              });
+            }
+
+            {% if resume %}
+            $("#address, #id_country, #id_state, #city, #zip").prop("required", false);
+            {% endif %}
+
+            function toggleReferralSourceOther() {
+              var isOther = $("[name='referral_source']").val() === "other";
+              $("#referral_source_other_wrap").toggleClass("hidden", !isOther);
+              $("[name='referral_source_other']").prop("required", isOther);
+              if (!isOther) {
+                $("[name='referral_source_other']").val("");
+              }
+              syncRequiredStars();
+            }
+            toggleReferralSourceOther();
+            $("[name='referral_source']").on("change", toggleReferralSourceOther);
         })
       </script>
 

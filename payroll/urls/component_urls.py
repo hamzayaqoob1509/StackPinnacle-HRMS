@@ -12,14 +12,65 @@ from payroll.cbv import (
     asset_fine,
     deduction,
     loan_advance_salary,
+    pay_adjustments,
     payslip,
     reimbursements,
     salary_structure,
 )
 from payroll.models.models import Deduction
-from payroll.views import component_views
+from payroll.views import (
+    component_formula_views,
+    component_views,
+    pay_adjustment_import_views,
+    salary_structure_preview,
+)
 
 urlpatterns = [
+    path(
+        "component-code-check/",
+        component_formula_views.check_component_code,
+        name="component-code-check",
+    ),
+    path(
+        "employee-pick-rows/",
+        component_formula_views.employee_pick_rows,
+        name="employee-pick-rows",
+    ),
+    path(
+        "component-applies-rows/",
+        component_formula_views.component_applies_rows,
+        name="component-applies-rows",
+    ),
+    path(
+        "component-formula-preview/",
+        component_formula_views.preview_component_formula,
+        name="component-formula-preview",
+    ),
+    path(
+        "component-limit-preview/",
+        component_formula_views.preview_maximum_unit,
+        name="component-limit-preview",
+    ),
+    path(
+        "component-library/",
+        component_formula_views.component_library_picker,
+        name="component-library",
+    ),
+    path(
+        "load-component-library/",
+        component_formula_views.load_component_library,
+        name="load-component-library",
+    ),
+    path(
+        "salary-structure-preview/<int:pk>/",
+        salary_structure_preview.preview_salary_structure,
+        name="salary-structure-preview",
+    ),
+    path(
+        "salary-structure-employees/<int:pk>/",
+        salary_structure_preview.salary_structure_employees,
+        name="salary-structure-employees",
+    ),
     path(
         "individual-payslip-tab-list/<int:pk>/",
         payslip.PayrollTab.as_view(),
@@ -28,6 +79,16 @@ urlpatterns = [
     path("view-payslip/", payslip.PayslipView.as_view(), name="view-payslip"),
     path("payslip-list/", payslip.PayslipList.as_view(), name="payslip-list"),
     path("payslip-navbar/", payslip.PayslipNav.as_view(), name="payslip-navbar"),
+    path(
+        "payslip-run-list/<int:batch_id>/",
+        payslip.PayslipRunList.as_view(),
+        name="payslip-run-list",
+    ),
+    path(
+        "payslip-run-navbar/<int:batch_id>/",
+        payslip.PayslipRunNav.as_view(),
+        name="payslip-run-navbar",
+    ),
     path(
         "payslip-bulk-export-data",
         payslip.PayslipBulkExport.as_view(),
@@ -253,6 +314,61 @@ urlpatterns = [
         deduction.DeductionFormView.as_view(),
         name="create-deduction",
     ),
+    path(
+        "pay-adjustment-import/",
+        pay_adjustment_import_views.pay_adjustment_import,
+        name="pay-adjustment-import",
+    ),
+    path(
+        "pay-adjustment-import-confirm/",
+        pay_adjustment_import_views.pay_adjustment_import_confirm,
+        name="pay-adjustment-import-confirm",
+    ),
+    path(
+        "pay-adjustment-import-errors/",
+        pay_adjustment_import_views.pay_adjustment_import_errors,
+        name="pay-adjustment-import-errors",
+    ),
+    path(
+        "pay-adjustment-import-template/",
+        pay_adjustment_import_views.pay_adjustment_import_template,
+        name="pay-adjustment-import-template",
+    ),
+    path(
+        "pay-adjustment-nav/",
+        pay_adjustments.PayAdjustmentNav.as_view(),
+        name="pay-adjustment-nav",
+    ),
+    path(
+        "pay-adjustment-list-view/",
+        pay_adjustments.PayAdjustmentListView.as_view(),
+        name="pay-adjustment-list-view",
+    ),
+    path(
+        "create-pay-adjustment/",
+        pay_adjustments.PayAdjustmentFormView.as_view(),
+        name="create-pay-adjustment",
+    ),
+    path(
+        "update-pay-adjustment/<int:pk>/",
+        pay_adjustments.PayAdjustmentFormView.as_view(),
+        name="update-pay-adjustment",
+    ),
+    path(
+        "set-pay-adjustment-status/<int:pk>/",
+        pay_adjustments.set_pay_adjustment_status,
+        name="set-pay-adjustment-status",
+    ),
+    path(
+        "pay-adjustment-bulk-delete/",
+        pay_adjustments.pay_adjustment_bulk_delete,
+        name="pay-adjustment-bulk-delete",
+    ),
+    path(
+        "delete-pay-adjustment/<int:pk>/",
+        pay_adjustments.delete_pay_adjustment,
+        name="delete-pay-adjustment",
+    ),
     # path("view-deduction/", component_views.view_deduction, name="view-deduction"),
     path(
         "deduction-view-list/",
@@ -380,6 +496,11 @@ urlpatterns = [
         "get-assigned-leaves/",
         component_views.get_assigned_leaves,
         name="get-assigned-leaves",
+    ),
+    path(
+        "bonus-points-note/",
+        component_views.bonus_points_note,
+        name="bonus-points-note",
     ),
     path(
         "approve-reimbursements/",

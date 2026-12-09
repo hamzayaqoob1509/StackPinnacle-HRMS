@@ -1,10 +1,12 @@
 import os
+import re
 from datetime import date, datetime
 
 from django.db import models
 from django.forms import ValidationError
 from django.middleware.csrf import get_token
 from django.urls import reverse_lazy
+from django.utils.html import format_html, format_html_join
 from django.utils.text import format_lazy
 from django.utils.translation import gettext_lazy as _
 
@@ -26,7 +28,6 @@ PRIORITY = [
 MANAGER_TYPES = [
     ("department", _("Department")),
     ("job_position", _("Job Position")),
-    ("individual", _("Individual")),
 ]
 
 TICKET_TYPES = [
@@ -276,15 +277,95 @@ class Ticket(HorillaModel):
 
         return assigned_to
 
+    @staticmethod
+    def clean_tag_color(color):
+        """
+        Return a colour value that is safe to place in a style attribute
+
+        Parameters:
+            color (str): the colour stored on a tag
+
+        Returns:
+            str: the colour without a trailing semicolon, or a neutral grey when
+            the stored value is not a plain hex, named or rgb colour
+        """
+        value = str(color or "").strip().rstrip(";").strip()
+        if re.match(
+            r"^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20}|rgba?\(\s*\d{1,3}\s*(?:,\s*\d{1,3}\s*){2}(?:,\s*[\d.]+\s*)?\))$",
+            value,
+        ):
+            return value
+        return "#6b7280"
+
+    @staticmethod
+    def get_tag_pill_style(color):
+        """
+        Build the background and text colour of a tag pill
+
+        Parameters:
+            color (str): the colour stored on a tag
+
+        Returns:
+            str: style declarations with the tag colour as the background and a
+            light or dark text colour chosen for readability
+        """
+        color = Ticket.clean_tag_color(color)
+        text = "#ffffff"
+        hex_value = color.lstrip("#")
+        if color.startswith("#") and len(hex_value) in (3, 6):
+            if len(hex_value) == 3:
+                hex_value = "".join(char * 2 for char in hex_value)
+            red, green, blue = (int(hex_value[i : i + 2], 16) for i in (0, 2, 4))
+            if (red * 299 + green * 587 + blue * 114) / 1000 > 160:
+                text = "#1f2937"
+        return f"background: {color}; color: {text};"
+
     def get_tags_col(self):
         """
-        This method is used to get the tags column
+        This method is used to get the tags column as coloured pills
         """
-        tags = self.tags.all()
-        if tags:
-            tags = ", ".join([tag.title for tag in tags])
+        tags = list(self.tags.all())
+        if not tags:
+            return ""
+        pills = format_html_join(
+            "",
+            '<span style="display: inline-block; padding: 1px 10px; border-radius: 9999px; font-size: 12px; font-weight: 500; line-height: 1.5; white-space: nowrap; {}">{}</span>',
+            ((self.get_tag_pill_style(tag.color), tag.title) for tag in tags),
+        )
+        return format_html(
+            '<div style="display: flex; flex-wrap: wrap; gap: 4px;" title="{}">{}</div>',
+            ", ".join(tag.title for tag in tags),
+            pills,
+        )
 
-        return tags
+    def can_manage_priority(self):
+        """
+        Only managers and assignees may change the priority and deadline
+        after the ticket is created.
+        """
+        request = getattr(_thread_locals, "request", None)
+        user = getattr(request, "user", None)
+        employee = getattr(user, "employee_get", None)
+
+        if employee and user.has_perm("helpdesk.change_ticket"):
+            return True
+
+        if self.pk and self.assigned_to.filter(pk=employee.pk).exists():
+            return True
+
+        if self.employee_id and self.employee_id.get_reporting_manager() == employee:
+            return True
+
+        if self.assigning_type == "job_position":
+            department = self.get_raised_on_object().department_id
+        elif self.assigning_type == "department":
+            department = self.get_raised_on_object()
+        else:
+            return False
+
+        return DepartmentManager.objects.filter(
+            manager=employee, department=department
+        ).exists()
 
     def get_priority_stars(self):
         """
@@ -294,14 +375,24 @@ class Ticket(HorillaModel):
         csrf_token = get_token(request)
         rating_inputs = ""
         checked_value = {"low": "1", "medium": "2", "high": "3"}.get(self.priority, "1")
+        editable = self.can_manage_priority()
 
         for i in "321":
             checked = "checked" if i == checked_value else ""
             title = {"1": _("Low"), "2": _("Medium"), "3": _("High")}[i]
 
             rating_inputs += f"""
-                <input type="radio" id="star{i}{self.id}" name="rating" class="rating-radio" value="{i}" {checked} />
+                <input type="radio" id="star{i}{self.id}" name="rating" class="rating-radio" value="{i}" {checked} {"" if editable else "disabled"} />
                 <label for="star{i}{self.id}" title="{title}"></label>
+            """
+
+        if not editable:
+            return f"""
+                <div class="d-flex">
+                    <div class="oh-rate" style="pointer-events: none" onclick="event.stopPropagation()">
+                        {rating_inputs}
+                    </div>
+                </div>
             """
 
         html = f"""

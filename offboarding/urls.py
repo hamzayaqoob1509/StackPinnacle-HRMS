@@ -161,6 +161,21 @@ urlpatterns = [
         name="delete-offboarding-employee",
     ),
     path("delete-offboarding-task/", views.delete_task, name="delete-offboarding-task"),
+    path(
+        "employee-tasks-view/",
+        exit_process.EmployeeTasksPage.as_view(),
+        name="employee-tasks-view",
+    ),
+    path(
+        "employee-tasks-nav/",
+        exit_process.EmployeeTasksNav.as_view(),
+        name="employee-tasks-nav",
+    ),
+    path(
+        "employee-tasks-list/",
+        exit_process.EmployeeTasksList.as_view(),
+        name="employee-tasks-list",
+    ),
     # path(
     #     "offboarding-individual-view/<int:emp_id>/",
     #     views.offboarding_individual_view,
@@ -255,6 +270,36 @@ urlpatterns = [
     ),
     path("update-letter-status/", views.update_status, name="update-letter-status"),
     path(
+        "cancel-resignation-request/<int:id>/",
+        views.cancel_resignation_request,
+        name="cancel-resignation-request",
+    ),
+    path(
+        "resignation-cancellation-decision/<int:id>/<str:action>/",
+        views.decide_resignation_cancellation_request,
+        name="resignation-cancellation-decision",
+    ),
+    path(
+        "resignation-request-view-comment/<int:letter_id>/",
+        views.view_resignation_comment,
+        name="resignation-request-view-comment",
+    ),
+    path(
+        "resignation-request-add-comment/<int:letter_id>/",
+        views.create_resignation_comment,
+        name="resignation-request-add-comment",
+    ),
+    path(
+        "resignation-request-delete-comment/<int:comment_id>/",
+        views.delete_resignation_comment,
+        name="resignation-request-delete-comment",
+    ),
+    path(
+        "delete-resignation-comment-file/",
+        views.delete_resignation_comment_file,
+        name="delete-resignation-comment-file",
+    ),
+    path(
         "enable-resignation-request/",
         views.enable_resignation_request,
         name="enable-resignation-request",
@@ -284,11 +329,6 @@ urlpatterns = [
         "dashboard-department-chart/",
         views.department_job_postion_chart,
         name="dashboard-department-chart",
-    ),
-    path(
-        "dashboard-join-chart/",
-        views.dashboard_join_chart,
-        name="dashboard-join-chart",
     ),
     path(
         "list-dashboard-task-status/",

@@ -20,7 +20,7 @@ def get_payroll_settings(request=None):
     back to the unscoped table instead; currency display is not tenant data.
     """
     settings = (
-        models.PayrollSettings.objects.first()
+        models.PayrollSettings.for_selected_company()
         or models.PayrollSettings.objects.entire().order_by("pk").first()
     )
     if settings is None:

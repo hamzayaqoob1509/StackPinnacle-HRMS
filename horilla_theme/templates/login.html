@@ -104,7 +104,7 @@
         </script>
         <script src="{% static '/jquery/jquery.min.js' %}"></script>
     </head>
-    <body class="bg-[{{theme_obj.primary_50}}] font-[Inter,_sans-serif]">
+    <body class="bg-[{{theme_obj.primary_200}}] font-[Inter,_sans-serif]">
         <div class="oh-alert-container">
             {% for message in messages %}
                 <div class="oh-alert oh-alert--animated {{ message.tags }}">
@@ -114,7 +114,7 @@
         </div>
 
         <div class="h-screen w-full flex items-center justify-center">
-            <div class="bg-[{{theme_obj.primary_200}}] p-[50px] rounded-2xl [box-shadow:0px_0px_25px_#a1a1a1] w-[450px]">
+            <div class="bg-white p-[50px] rounded-2xl [box-shadow:0px_0px_25px_#a1a1a1] w-[450px]">
                 <img
                     src="{% if white_label_company.icon %}{{white_label_company.icon.url}}{% else %}{% static 'images/ui/stack-pinnacle-logo-no-background.webp' %}{% endif %}"
                     alt="{{ white_label_company_name }}"
@@ -129,7 +129,7 @@
                 <p class="mb-5 text-center text-sm text-color-600">
                     {% trans "Please login to access the dashboard." %}
                 </p>
-                <form method="post" class="oh-form-group">
+                <form method="post" class="oh-form-group" id="passwordLoginForm" {% if hide_password_form and not form_username and not field_errors %}hidden{% endif %}>
                     {% csrf_token %}
                     <div class="mb-3">
                         <label for="username" class="text-sm text-color-600">{% trans "Username" %}</label>
@@ -137,9 +137,15 @@
                             type="text"
                             id="username"
                             name="username"
+                            value="{{ form_username }}"
+                            autocomplete="username"
+                            {% if field_errors.username %}autofocus aria-invalid="true" aria-describedby="username-error"{% elif not form_username %}autofocus{% endif %}
                             placeholder="{% trans 'e.g. adam.luis@horilla.com' %}"
-                            class="text-color-600 w-full border border-dark-50 rounded-md p-3 mt-1 focus-visible:outline-0 placeholder:text-[#00000041] placeholder:font-medium text-xs [transition:.3s] {% if theme_obj %} focus:border-[{{theme_obj.primary_700}}] {% else %} focus:border-primary-600 {% endif %}"
+                            class="text-color-600 w-full border {% if field_errors.username %}border-danger{% else %}border-dark-50{% endif %} rounded-md p-3 mt-1 focus-visible:outline-0 placeholder:text-[#00000041] placeholder:font-medium text-xs [transition:.3s] {% if theme_obj %} focus:border-[{{theme_obj.primary_700}}] {% else %} focus:border-primary-600 {% endif %}"
                         >
+                        {% if field_errors.username %}
+                            <p id="username-error" role="alert" class="text-xs text-danger mt-1">{{ field_errors.username }}</p>
+                        {% endif %}
                     </div>
                     <label for="password" class="text-sm text-color-600">{% trans "Password" %}</label>
                     <div class="oh-password-input-container relative">
@@ -147,8 +153,11 @@
                             type="password"
                             id="password"
                             name="password"
+                            autocomplete="current-password"
+                            {% if field_errors.password %}aria-invalid="true" aria-describedby="password-error"{% endif %}
+                            {% if form_username and not field_errors.username %}autofocus{% endif %}
                             placeholder="{% trans 'Enter Password' %}"
-                            class="oh-input--password text-color-600 p-3 pr-[40px] w-full border border-dark-50 rounded-md mt-1 focus-visible:outline-0 placeholder:text-[#00000041] placeholder:font-medium text-xs [transition:.3s] {% if theme_obj %} focus:border-[{{theme_obj.primary_700}}] {% else %} focus:border-primary-600 {% endif %}"
+                            class="oh-input--password text-color-600 p-3 pr-[40px] w-full border {% if field_errors.password %}border-danger{% else %}border-dark-50{% endif %} rounded-md mt-1 focus-visible:outline-0 placeholder:text-[#00000041] placeholder:font-medium text-xs [transition:.3s] {% if theme_obj %} focus:border-[{{theme_obj.primary_700}}] {% else %} focus:border-primary-600 {% endif %}"
                         >
                         <span
                             type="button"
@@ -166,6 +175,9 @@
                             ></ion-icon>
                         </span>
                     </div>
+                    {% if field_errors.password %}
+                        <p id="password-error" role="alert" class="text-xs text-danger mt-1">{{ field_errors.password }}</p>
+                    {% endif %}
                     {% if not initialize_database %}
                         <div class="flex justify-end">
                             <a
@@ -183,6 +195,7 @@
                         <img src='{% static "horilla_theme/assets/icons/sign.svg" %}' alt=""> {% trans "Sign In" %}
                     </button>
                 </form>
+                {% include "sso_buttons.html" with btn_class="p-3 mt-3 w-full flex gap-3 justify-center items-center rounded-md border border-dark-50 text-sm font-medium text-color-600 hover:bg-[#f5f5f5] [transition:.3s]" %}
                 {% if initialize_database %}
                     <div>
                         <div class="d-flex gap-2">
@@ -231,7 +244,6 @@
         <script>
             document.querySelectorAll('.oh-password-input--toggle').forEach(toggle => {
                 toggle.addEventListener('click', function (e) {
-                    console.log("ppppppppppppppp")
                     e.preventDefault();
                     const container = this.closest('.oh-password-input-container');
 

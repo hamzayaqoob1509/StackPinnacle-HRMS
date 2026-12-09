@@ -23,14 +23,21 @@ from attendance.cbv import (
     late_come_and_early_out,
     my_attendances,
 )
+from attendance.cbv import punch_restrictions as punch_cbv
 from attendance.views import clock_in_out
 from attendance.views import dashboard as attendance_dashboard
-from attendance.views import geofaceconfig, penalty, requests, search
+from attendance.views import (
+    geofaceconfig,
+    penalty,
+    punch_restrictions,
+    requests,
+    search,
+)
 from base.forms import AttendanceAllowedIPForm
 from base.models import AttendanceAllowedIP
 from base.views import add_remove_dynamic_fields
 
-from .views import summary, views
+from .views import daywise_import, regularisation_import, summary, views
 
 urlpatterns = [
     path(
@@ -331,6 +338,8 @@ urlpatterns = [
     ),
     path("clock-in/", clock_in_out.clock_in, name="clock-in"),
     path("clock-out/", clock_in_out.clock_out, name="clock-out"),
+    path("punch-status/", clock_in_out.punch_status, name="punch-status"),
+    path("my-ip/", clock_in_out.my_ip, name="my-ip"),
     path(
         "on-time-view/",
         views.on_time_view,
@@ -549,6 +558,11 @@ urlpatterns = [
         name="update-fields-based-shift",
     ),
     path(
+        "get-shift-based-fields/",
+        views.get_shift_based_fields,
+        name="get-shift-based-fields",
+    ),
+    path(
         "update-worked-hour-field/",
         views.update_worked_hour_field,
         name="update-worked-hour-field",
@@ -656,7 +670,7 @@ urlpatterns = [
         views.delete_comment_file,
         name="delete-comment-file",
     ),
-    path("work-records/", views.work_records, name="work-records"),
+    path("work-status/", views.work_records, name="work-records"),
     path("work-record-export/", views.work_record_export, name="work-record-export"),
     path(
         "work-records-change-month/",
@@ -840,6 +854,76 @@ urlpatterns = [
         name="attendance-settings-update",
     ),
     path(
+        "geofencing-settings/",
+        punch_restrictions.geofencing_settings_view,
+        name="geofencing-settings",
+    ),
+    path(
+        "ip-restriction-settings/",
+        punch_restrictions.ip_restriction_settings_view,
+        name="ip-restriction-settings",
+    ),
+    path(
+        "punch-treatments/",
+        punch_restrictions.punch_treatments_settings_view,
+        name="punch-treatments",
+    ),
+    path(
+        "punch-rule/<str:kind>/",
+        punch_restrictions.punch_rule_form,
+        name="punch-rule-form",
+    ),
+    path(
+        "punch-rule/<str:kind>/<int:pk>/",
+        punch_restrictions.punch_rule_form,
+        name="punch-rule-form",
+    ),
+    path(
+        "punch-rule-delete/<str:kind>/<int:pk>/",
+        punch_restrictions.punch_rule_delete,
+        name="punch-rule-delete",
+    ),
+    path(
+        "punch-treatment-list/",
+        punch_cbv.PunchTreatmentList.as_view(),
+        name="punch-treatment-list",
+    ),
+    path(
+        "punch-treatment-nav/",
+        punch_cbv.PunchTreatmentNav.as_view(),
+        name="punch-treatment-nav",
+    ),
+    path(
+        "punch-treatment-set/<int:pk>/",
+        punch_restrictions.punch_treatment_set,
+        name="punch-treatment-set",
+    ),
+    path(
+        "punch-rule-list/<str:kind>/",
+        punch_cbv.punch_rule_list,
+        name="punch-rule-list",
+    ),
+    path(
+        "punch-rule-nav/<str:kind>/",
+        punch_cbv.PunchRuleNav.as_view(),
+        name="punch-rule-nav",
+    ),
+    path(
+        "punch-rule-employees/",
+        punch_restrictions.punch_rule_employees,
+        name="punch-rule-employees",
+    ),
+    path(
+        "punch-default/<str:kind>/<int:pk>/",
+        punch_restrictions.punch_default_form,
+        name="punch-default-form",
+    ),
+    path(
+        "punch-default-delete/<str:kind>/<int:pk>/",
+        punch_restrictions.punch_default_delete,
+        name="punch-default-delete",
+    ),
+    path(
         "allowed-ips/",
         views.allowed_ips,
         name="allowed-ips",
@@ -1006,16 +1090,6 @@ urlpatterns = [
         name="attendance-dashboard-kpi",
     ),
     path(
-        "dashboard/api/weekly/",
-        att_dashboard.attendance_weekly_trend,
-        name="attendance-dashboard-weekly",
-    ),
-    path(
-        "dashboard/api/departments/",
-        att_dashboard.attendance_department_breakdown,
-        name="attendance-dashboard-dept",
-    ),
-    path(
         "dashboard/api/late-early/",
         att_dashboard.attendance_late_early_data,
         name="attendance-dashboard-late-early",
@@ -1031,19 +1105,14 @@ urlpatterns = [
         name="attendance-dashboard-hours",
     ),
     path(
-        "dashboard/api/shifts/",
-        att_dashboard.attendance_shift_distribution,
-        name="attendance-dashboard-shifts",
+        "dashboard/api/attendance-percentage/",
+        att_dashboard.attendance_percentage_by_dimension,
+        name="attendance-dashboard-percentage",
     ),
     path(
-        "dashboard/api/absenteeism/",
-        att_dashboard.attendance_absenteeism_trend,
-        name="attendance-dashboard-absenteeism",
-    ),
-    path(
-        "dashboard/api/work-types/",
-        att_dashboard.attendance_work_type_distribution,
-        name="attendance-dashboard-work-types",
+        "dashboard/api/absence-percentage/",
+        att_dashboard.absence_percentage_by_dimension,
+        name="attendance-dashboard-absence-percentage",
     ),
     path(
         "dashboard/api/avg-hours/",
@@ -1056,9 +1125,14 @@ urlpatterns = [
         name="attendance-dashboard-absentees",
     ),
     path(
-        "dashboard/api/clockin-dist/",
-        att_dashboard.attendance_clockin_distribution,
-        name="attendance-dashboard-clockin",
+        "dashboard/api/frequent-late/",
+        att_dashboard.attendance_frequent_late,
+        name="attendance-dashboard-frequent-late",
+    ),
+    path(
+        "dashboard/api/frequent-early/",
+        att_dashboard.attendance_frequent_early,
+        name="attendance-dashboard-frequent-early",
     ),
     path(
         "dashboard/api/calendar/",
@@ -1075,6 +1149,11 @@ urlpatterns = [
         "monthly-summary/",
         summary.attendance_monthly_summary,
         name="attendance-monthly-summary",
+    ),
+    path(
+        "monthly-summary/default-range/",
+        summary.monthly_summary_default_range,
+        name="attendance-monthly-summary-default-range",
     ),
     path(
         "monthly-summary/table/",
@@ -1100,6 +1179,43 @@ urlpatterns = [
         "monthly-summary/conflict-resolve/",
         summary.attendance_monthly_summary_conflict_resolve,
         name="attendance-monthly-summary-conflict-resolve",
+    ),
+    # Ctrl/Shift-click a range of calendar day cells, then apply one status
+    # to all of them at once — the in-context sibling of the spreadsheet-based
+    # bulk regularisation above, for when the days are all visible together
+    # on one employee's calendar rather than scattered across the summary.
+    path(
+        "monthly-summary/conflict-bulk-resolve/",
+        summary.attendance_monthly_summary_conflict_bulk_resolve,
+        name="attendance-monthly-summary-conflict-bulk-resolve",
+    ),
+    # Bulk regularisation by spreadsheet: download the days awaiting a
+    # decision, fill one column, upload. See regularisation_import for why the
+    # template is pre-filled rather than empty.
+    path(
+        "monthly-summary/day-wise-template/",
+        daywise_import.daywise_template,
+        name="attendance-daywise-template",
+    ),
+    path(
+        "monthly-summary/day-wise-import/",
+        daywise_import.daywise_import,
+        name="attendance-daywise-import",
+    ),
+    path(
+        "monthly-summary/regularisation-template/",
+        regularisation_import.regularisation_template,
+        name="attendance-regularisation-template",
+    ),
+    path(
+        "monthly-summary/regularisation-import/",
+        regularisation_import.regularisation_import,
+        name="attendance-regularisation-import",
+    ),
+    path(
+        "monthly-summary/regularisation-confirm/",
+        regularisation_import.regularisation_confirm,
+        name="attendance-regularisation-confirm",
     ),
     path(
         "monthly-summary/bulk-override/",

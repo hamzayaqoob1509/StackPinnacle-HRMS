@@ -43,6 +43,10 @@ from horilla.methods import get_horilla_model_class
 from horilla.models import HorillaModel, has_xss, upload_path
 from horilla_audit.methods import get_diff
 from horilla_audit.models import HorillaAuditInfo, HorillaAuditLog
+from horilla_auth.methods import (
+    generate_random_password,
+    generate_unique_fallback_username,
+)
 from horilla_auth.models import HorillaUser
 from horilla_views.cbv_methods import render_template
 
@@ -77,7 +81,9 @@ class Employee(models.Model):
         ("married", _("Married")),
         ("divorced", _("Divorced")),
     )
-    badge_id = models.CharField(max_length=50, null=True, blank=True)
+    badge_id = models.CharField(
+        max_length=50, null=True, blank=True, verbose_name=_("Badge ID")
+    )
     employee_user_id = models.OneToOneField(
         HorillaUser,
         on_delete=models.CASCADE,
@@ -95,8 +101,8 @@ class Employee(models.Model):
     employee_profile = models.ImageField(
         upload_to=upload_path, null=True, blank=True, verbose_name=_("Profile Image")
     )
-    email = models.EmailField(max_length=254, unique=True)
-    phone = models.CharField(max_length=25, validators=[phone_validator])
+    email = models.EmailField(max_length=254, unique=True, null=True, blank=True)
+    phone = models.CharField(max_length=25, blank=True, validators=[phone_validator])
     address = models.TextField(max_length=200, blank=True, null=True)
     country = models.CharField(max_length=100, blank=True, null=True)
     state = models.CharField(max_length=100, null=True, blank=True)
@@ -104,7 +110,7 @@ class Employee(models.Model):
     zip = models.CharField(max_length=20, null=True, blank=True, verbose_name=_("Zip"))
     dob = models.DateField(null=True, blank=True, verbose_name=_("Date of Birth"))
     gender = models.CharField(
-        max_length=10, null=True, choices=choice_gender, default="male"
+        max_length=10, null=True, blank=True, choices=choice_gender
     )
     qualification = models.CharField(max_length=50, blank=True, null=True)
     experience = models.IntegerField(null=True, blank=True)
@@ -163,6 +169,13 @@ class Employee(models.Model):
                     errors[field.name] = ValidationError(
                         _("Potential XSS content detected.")
                     )
+
+        # Run Django's own field validation too (validators=[...], choices, blank
+        # rules); skipping it left every model-level validator inert.
+        try:
+            super().clean_fields(exclude=exclude)
+        except ValidationError as e:
+            errors = e.update_error_dict(errors)
 
         if errors:
             raise ValidationError(errors)
@@ -231,7 +244,7 @@ class Employee(models.Model):
                 and self.employee_work_info.reporting_manager_id
                 == request.user.employee_get
             ):
-                return 'style="color: inherit; text-decoration: none; background-color: hsl(38.08deg 100% 50% / 8%);"'
+                return 'style="color: inherit; text-decoration: none; background-color: rgba(255, 166, 0, 0.158);"'
             else:
                 return ""
         else:
@@ -251,19 +264,15 @@ class Employee(models.Model):
 
     def get_shift_schedule(self):
         """
-        This method is used to check if the employee has a shift assigned
-        """
-        from base.methods import is_holiday
+        This method is used to find the shift the employee works today in the roster.
 
-        today = datetime.today().date()
-        if is_holiday(today, self):
-            return None
-        shift = self.get_shift()
-        day = datetime.today().strftime("%A").lower()
-        if not shift:
-            return None
-        schedule = shift.employeeshiftschedule_set.filter(day__day=day).first()
-        return schedule if schedule else None
+        Returns:
+            the ResolvedDay of today, or None on a non-working day or without a shift.
+        """
+        from base.models import Roster
+
+        resolved = Roster.day_info(self, datetime.today().date())
+        return resolved if resolved.is_working and resolved.shift else None
 
     def get_mail(self):
         """
@@ -272,10 +281,13 @@ class Employee(models.Model):
         """
         work_info = getattr(self, "employee_work_info", None)
         work_email = getattr(work_info, "email", None)
-        return work_email if work_email is not None else self.email
+        return work_email or self.email or None
 
     def get_email(self):
-        return self.get_mail()
+        """
+        The employee's email for display; blank when they have none
+        """
+        return self.get_mail() or ""
 
     def get_work_type(self):
         """
@@ -328,6 +340,20 @@ class Employee(models.Model):
             return self.employee_profile.url
         return static("images/ui/default_avatar.jpg")
 
+    def punch_treatment_col(self):
+        """The punch treatment column of the Punch Treatments list: a select that saves on change."""
+        from base.models import PunchTreatment
+
+        own = getattr(self, "punch_treatment", None)
+        return render_template(
+            path="attendance/settings/_punch_treatment_cell.html",
+            context={
+                "instance": self,
+                "mode": own.mode if own else PunchTreatment.DEFAULT_MODE,
+                "choices": PunchTreatment.MODE_CHOICES,
+            },
+        )
+
     def get_active_status(self):
         """
         This method is used to return the active/inactive status of the employee
@@ -346,7 +372,9 @@ class Employee(models.Model):
         )
         status = _("Expected working")
         if leaves_requests.exists():
-            if leaves_requests.filter(status="approved").exists():
+            if leaves_requests.filter(
+                status__in=["approved", "cancel_requested"]
+            ).exists():
                 status = _("On Leave")
             elif leaves_requests.filter(status="requested"):
                 status = _("Waiting Approval")
@@ -613,6 +641,61 @@ class Employee(models.Model):
         url = reverse_lazy("employee-view-individual", kwargs={"obj_id": self.pk})
         return url
 
+    def get_pay_contract(self):
+        """
+        The contract this employee's pay is read from: the active one, and
+        nothing when there is none. Pay lives on the contract; the salary fields
+        on the work information are the old copy and are no longer shown or
+        edited.
+        """
+        if not apps.is_installed("payroll"):
+            return None
+        return (
+            self.contract_set.filter(contract_status="active")
+            .order_by("-contract_start_date", "-id")
+            .first()
+        )
+
+    def get_pay_summary(self):
+        """
+        The one figure to show for this employee's pay, and what it is called:
+        the monthly CTC when the contract is on a CTC Down structure (that is
+        the number the structure divides), the hourly rate for an hourly
+        contract, the basic salary otherwise. None when there is no active
+        contract.
+        """
+        contract = self.get_pay_contract()
+        if contract is None:
+            return None
+        structure = contract.salary_structure_id
+        if structure is not None and (structure.structure_mode or "") == "ctc_down":
+            return {
+                "label": _("CTC"),
+                "amount": contract.monthly_ctc or contract.wage,
+                "contract": contract,
+            }
+        if contract.wage_type == "hourly":
+            return {
+                "label": _("Hourly"),
+                "amount": contract.hourly_wage or contract.wage,
+                "contract": contract,
+            }
+        return {"label": _("Basic"), "amount": contract.wage, "contract": contract}
+
+    def get_pay_contracts_list_url(self):
+        """The contracts list showing just this employee's contracts."""
+        return f"{reverse('view-contract')}?employee_id={self.pk}&filter_applied=true"
+
+    def get_pay_contract_url(self):
+        """
+        Where the pay is changed: the edit form of the active contract, or, with
+        no active contract, the contracts list showing just this employee's.
+        """
+        contract = self.get_pay_contract()
+        if contract is not None:
+            return reverse("update-contract", kwargs={"contract_id": contract.pk})
+        return f"{reverse('view-contract')}?employee_id={self.pk}&filter_applied=true"
+
     def get_profile_url(self):
         """
         This method to get individual  url
@@ -676,13 +759,12 @@ class Employee(models.Model):
         Recruitment model
         """
 
-        unique_together = ("employee_first_name", "employee_last_name", "email")
         permissions = (
             ("change_ownprofile", "Update own profile"),
             ("view_ownprofile", "View Own Profile"),
         )
         ordering = [
-            "employee_first_name",
+            "id",
         ]
         constraints = [
             models.UniqueConstraint(
@@ -709,10 +791,11 @@ class Employee(models.Model):
         """
         from base.models import EmailLog
 
+        mail = self.get_mail()
+        if not mail:
+            return None
         return (
-            EmailLog.objects.filter(to__icontains=self.get_mail())
-            .order_by("-created_at")
-            .first()
+            EmailLog.objects.filter(to__iexact=mail).order_by("-created_at").first()
         )
 
     def get_subordinate_employees(self):
@@ -794,6 +877,8 @@ class Employee(models.Model):
             )
 
     def save(self, *args, **kwargs):
+        # No email is stored as NULL, so any number of employees can have none
+        self.email = self.email or None
         self.full_clean()
         super().save(*args, **kwargs)
 
@@ -806,17 +891,26 @@ class Employee(models.Model):
         if employee.employee_user_id is None:
             # Create user if no corresponding user exists
             username = self.email
-            password = str(self.phone)
+            password = generate_random_password()
+
+            # The email is unique among Employees, but an unrelated
+            # HorillaUser can already own it as a username -- e.g. an
+            # orphaned account left behind by a deleted employee. Fall back
+            # to a random username rather than crashing on the uniqueness
+            # constraint; email stays the real address either way. An
+            # employee without an email gets a random username too.
+            if not username or HorillaUser.objects.filter(username=username).exists():
+                username = generate_unique_fallback_username()
 
             user = HorillaUser.objects.create_user(
                 username=username,
-                email=username,
+                email=self.email or "",
                 password=password,
                 is_new_employee=True,
             )
             if not user:
                 user = HorillaUser.objects.create_user(
-                    username=username, email=username, password=password
+                    username=username, email=self.email or "", password=password
                 )
             self.employee_user_id = user
             # default permissions
@@ -848,7 +942,8 @@ class EmployeeTag(HorillaModel):
         to return color into correct format
         """
         return (
-            '<span style="height: 25px; width: 25px; '
+            '<span style="height: 25px; width:'
+            " 25px; "
             'background-color: {}; border-radius: 50%; display: inline-block;"></span>'
         ).format(self.color)
 
@@ -1133,6 +1228,12 @@ class NoteFiles(HorillaModel):
     def __str__(self):
         return self.files.name.split("/")[-1]
 
+    @property
+    def is_image(self):
+        """Whether the attachment has an image file extension."""
+        name = (self.files.name or "").lower()
+        return name.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"))
+
 
 class EmployeeNote(HorillaModel):
     """
@@ -1182,6 +1283,22 @@ class PolicyMultipleFile(HorillaModel):
         return self._attachment_name.endswith(
             (".png", ".jpg", ".jpeg", ".gif", ".webp")
         )
+
+    @property
+    def icon_class(self):
+        """Modifier for ``oh-file-icon`` so each file type gets its own icon."""
+        name = self._attachment_name
+        if name.endswith(".pdf"):
+            return "oh-file-icon--pdf"
+        if self.is_image or name.endswith(".svg"):
+            return "oh-file-icon--image"
+        if name.endswith((".xls", ".xlsx", ".xlsm", ".csv")):
+            return "oh-file-icon--excel"
+        if name.endswith((".doc", ".docx")):
+            return "oh-file-icon--word"
+        if name.endswith((".ppt", ".pptx")):
+            return "oh-file-icon--powerpoint"
+        return "oh-file-icon--default"
 
 
 class Policy(HorillaModel):

@@ -152,8 +152,9 @@ class AuditModelConfigForm(forms.ModelForm):
         ),
         help_text=_(
             "Select the models whose changes should be recorded in the audit log. "
-            "If no models are selected, the built-in defaults (Employee, "
-            "EmployeeWorkInformation, EmployeeBankDetails) are used."
+            "Until a list is saved, the built-in defaults (employee, payroll, "
+            "leave and attendance models) are tracked. Saving adds the "
+            "selection to them; the defaults cannot be removed."
         ),
     )
 
@@ -176,12 +177,7 @@ class AuditModelFieldsForm(forms.Form):
     fields_to_track = forms.MultipleChoiceField(
         required=False,
         label=_("Tracked Fields"),
-        widget=forms.SelectMultiple(
-            attrs={
-                "class": "oh-select oh-select-2 select2-hidden-accessible",
-                "style": "width:100%; height:240px;",
-            }
-        ),
+        widget=forms.CheckboxSelectMultiple,
         help_text=_("Leave empty to track every field on the model."),
     )
 

@@ -50,7 +50,7 @@ django-widget-tweaks==1.5.1
 # invalid write, disclosing data the caller's permissions deny on GET --
 # not reachable here, since no view sets AdminRenderer, but pinned past it
 # anyway rather than relying on that staying true).
-djangorestframework==3.18.1
+djangorestframework==3.18.3
 # 5.5.1, not 5.5.0: 5.5.0 caps pyjwt<2.10.0, which pins the JWT library to
 # a version with the advisories below. 5.5.1 drops the cap (pyjwt>=1.7.1).
 djangorestframework-simplejwt==5.5.1
@@ -58,8 +58,8 @@ djangorestframework-simplejwt==5.5.1
 # by default carries a verifier-side algorithm allow-list bypass
 # (PYSEC-2026-176) and skips RFC 7515 crit-header validation
 # (PYSEC-2026-120). Both sit directly on the JWT verification path this
-# project authenticates API clients with. 2.13.0 clears all six.
-PyJWT==2.13.0
+# project authenticates API clients with. 2.15.1 clears these and the later PYSEC-2026-4140..4152 batch.
+PyJWT==2.15.1
 drf-yasg==1.21.15
 
 # Data processing
@@ -68,18 +68,22 @@ openpyxl==3.1.5
 pandas>=2.1,<4
 XlsxWriter==3.2.9
 
-# PDF handling
-# PYSEC-2026-2860 (from_string allows script execution and local-file
-# exfiltration) has no upstream fix. Mitigated in base.methods.generate_pdf,
-# which XSS-checks the rendered body before wkhtmltopdf sees it.
+# PDF handling (rendered with xhtml2pdf; pdfkit/wkhtmltopdf are not used)
 PyMuPDF>=1.28.2,<2
-reportlab==4.0.9
+# svglib arrives through xhtml2pdf and is pinned because 1.5.1 has an unbounded
+# <use> expansion in svg2rlg() (CVE-2026-132275); 2.3.1 fixes it and needs
+# reportlab 4.4.3 or newer, which xhtml2pdf 0.2.17 allows (reportlab<5).
+reportlab==4.4.10
+svglib==2.3.1
 xhtml2pdf==0.2.17
 
 # Web scraping & HTML
 beautifulsoup4==4.15.0
 requests==2.34.2
 requests-oauthlib==2.0.0
+# Transitive via requests; 2.8.0 fixes the HTTPS-proxy TLS override and the
+# chunk-parser memory advisories that the release image scan fails on.
+urllib3>=2.8.0,<3
 
 # Google integration
 google-api-python-client==2.200.0
@@ -95,7 +99,7 @@ geopy==2.5.0
 pyzk==0.9
 
 # Image handling
-pillow>=12.3.0,<13
+pillow>=13.0.0,<14
 
 # Security & encryption
 # 50.0.0 clears all five known advisories against 44.0.2; 46.x and 49.x each
@@ -130,6 +134,12 @@ rapidfuzz>=3.14.6,<4
 # 3.8.x and spacy refuses a model from another minor. Raising this cap
 # means raising the model URL to match, in the same commit.
 spacy>=3.8.16,<3.9
+# preshed 3.0.14 (released 2026-10-24) breaks spacy 3.8.16: loading any model raises
+# "OverflowError: Python int too large to convert to C ssize_t" from the tokenizer, so
+# recruitment.views fails at import and the app does not start
+# (https://github.com/explosion/spaCy/issues/14058). Lift the pin once spacy or preshed
+# ships a fix.
+preshed==3.0.13
 # Not on PyPI -- spacy models are published only as GitHub release assets.
 # Named (PEP 508) form rather than a bare URL so pip knows which package
 # this provides before fetching it. The wheel is py3-none-any, so it is
@@ -145,8 +155,8 @@ bleach==6.4.0
 # bleach's CSS sanitizer (used by base.templatetags.basefilters.sanitize_html to
 # keep inline colour in rich text) imports tinycss2, which bleach does not
 # require -- it is the bleach[css] extra. It currently arrives only as a
-# transitive dependency of svglib, which is itself not pinned here, so without
-# this line the filter breaks at import on a clean install.
+# transitive dependency of svglib (pinned above), so without this line the
+# filter breaks at import on a clean install if svglib ever stops requiring it.
 tinycss2==1.5.1
 gunicorn==23.0.0
 packaging==26.3
@@ -161,7 +171,8 @@ msgpack>=1.2.2,<2
 # and thinc. 70.3.0 carries a path traversal (CVE-2025-47273), and
 # pip install --upgrade pip does not upgrade setuptools, so the image kept
 # the old one. Neither spacy nor thinc caps the version.
-setuptools==84.0.0
+setuptools==84.1.0
 
 # Testing
 coverage>=7.0
+tblib==3.2.2

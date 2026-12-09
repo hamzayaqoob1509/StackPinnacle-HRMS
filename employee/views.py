@@ -28,11 +28,11 @@ from django.conf import settings
 from django.contrib import messages
 from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
-from django.db import models
+from django.db import models, transaction
 from django.db.models import F, ProtectedError, Q
 from django.db.models.query import QuerySet
 from django.forms import DateInput, HiddenInput, Select
-from django.http import HttpResponse, JsonResponse
+from django.http import HttpResponse, HttpResponseBadRequest, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import render_to_string
 from django.urls import reverse
@@ -47,9 +47,12 @@ from accessibility.decorators import enter_if_accessible
 from accessibility.methods import update_employee_accessibility_cache
 from accessibility.middlewares import ACCESSIBILITY_CACHE_USER_KEYS
 from accessibility.models import DefaultAccessibility
+from base.backends import ConfiguredEmailBackend
 from base.forms import ModelForm
+from base.import_template_data import import_template_frame, write_import_xlsx
 from base.methods import (
     choosesubordinates,
+    employees_in_scope,
     filtersubordinates,
     filtersubordinatesemployeemodel,
     get_key_instances,
@@ -100,6 +103,7 @@ from employee.methods.methods import (
     error_data_template,
     get_ordered_badge_ids,
     process_employee_records,
+    send_employee_invitation,
     set_initial_password,
     valid_import_file_headers,
 )
@@ -113,6 +117,7 @@ from employee.models import (
     EmployeeWorkInformation,
     NoteFiles,
 )
+from employee.threading import InvitationMailSendThread
 from horilla.decorators import (
     hx_request_required,
     logger,
@@ -123,9 +128,12 @@ from horilla.decorators import (
 )
 from horilla.filters import HorillaPaginator
 from horilla.group_by import group_by_queryset
-from horilla.http.response import HorillaRedirect
-from horilla.methods import dynamic_attr, get_horilla_model_class
+from horilla.http.response import HorillaRedirect, with_bulk_result
+from horilla.methods import dynamic_attr, get_horilla_model_class, handle_no_permission
+from horilla.posted_ids import parse_posted_id_list
+from horilla.week import week_start
 from horilla_audit.models import AccountBlockUnblock, HistoryTrackingFields
+from horilla_auth.methods import generate_random_password
 from horilla_auth.models import HorillaUser
 from horilla_documents.forms import (
     DocumentForm,
@@ -410,6 +418,12 @@ def about_tab(request, pk, **kwargs):
     )
     bank_details = EmployeeBankDetails.objects.filter(employee_id=employee).first()
     work_info = EmployeeWorkInformation.objects.filter(employee_id=employee).first()
+    # add_df is the dynamic fields app's "Add Field" button, not a value to show.
+    custom_fields = [
+        field
+        for field in EmployeeForm(instance=employee).custom_fields()
+        if field.name != "add_df"
+    ]
     return render(
         request,
         "tabs/personal_tab.html",
@@ -419,6 +433,7 @@ def about_tab(request, pk, **kwargs):
             "contracts": contracts,
             "bank_details": bank_details,
             "work_info": work_info,
+            "custom_fields": custom_fields,
         },
     )
 
@@ -440,6 +455,11 @@ def allowances_deductions_tab(request, pk):
     if not employee:
         messages.error(request, _("Employee not found."))
         return HorillaRedirect(request)
+    if getattr(request.user, "employee_get", None) != employee and not (
+        request.user.has_perm("payroll.view_allowance")
+        and request.user.has_perm("payroll.view_deduction")
+    ):
+        return handle_no_permission(request)
     active_contracts = (
         employee.contract_set.filter(contract_status="active").first()
         if apps.is_installed("payroll")
@@ -807,7 +827,15 @@ def update_document_title(request, id):
 
     Returns: return document_tab template
     """
-    document = get_object_or_404(Document, id=id)
+    document = Document.find(id)
+    if document is None:
+        messages.error(request, _("No Document found matching the query."))
+        return HttpResponse("")
+    if not can_access_document(request, document, "horilla_documents.change_document"):
+        messages.error(
+            request, _("You do not have permission to update this document.")
+        )
+        return HttpResponse("")
     name = request.POST.get("title")
     if request.method == "POST":
         document.title = name
@@ -844,9 +872,14 @@ def document_delete(request, id):
             document_first = document
             document.delete()
 
+            message = (
+                _("Document request %(doc)s for %(employee)s deleted successfully")
+                if document_first.document_request_id_id
+                else _("Document %(doc)s for %(employee)s deleted successfully")
+            )
             messages.success(
                 request,
-                _("Document request %(doc)s for %(employee)s deleted successfully")
+                message
                 % {
                     "doc": document_first,
                     "employee": document_first.employee_id,
@@ -1096,6 +1129,9 @@ def document_reject(request, id):
     Returns:
     """
     document_obj = get_object_or_404(Document, id=id)
+    if not document_obj.document_request_id:
+        messages.error(request, _("Only document requests can be rejected"))
+        return HorillaRedirect(request)
     form = DocumentRejectForm()
     if document_obj.document:
         if request.method == "POST":
@@ -1134,7 +1170,9 @@ def document_bulk_approve(request):
         ids = request.POST.getlist("ids")
 
         # Documents with uploaded files
-        approved_docs = Document.objects.filter(id__in=ids).exclude(document="")
+        approved_docs = Document.objects.filter(
+            id__in=ids, document_request_id__isnull=False
+        ).exclude(document="")
         count_approved = approved_docs.update(status="approved")
 
         # Documents without uploaded files
@@ -1150,10 +1188,12 @@ def document_bulk_approve(request):
                 request, _(f"{not_uploaded_count} document(s) skipped (not uploaded)")
             )
 
-    refreshed = htmx_refresh_document_request_container(request)
-    if refreshed is not None:
-        return refreshed
-    return HorillaRedirect(request)
+    response = htmx_refresh_document_request_container(request)
+    if response is None:
+        response = HorillaRedirect(request)
+    if request.method == "POST":
+        response = with_bulk_result(response, count_approved, not_uploaded_count)
+    return response
 
 
 @login_required
@@ -1187,17 +1227,19 @@ def document_bulk_reject(request):
     if request.method == "POST" and form.is_valid():
         reject_reason = form.cleaned_data["reject_reason"]
         updated_count = (
-            Document.objects.filter(id__in=ids)
+            Document.objects.filter(id__in=ids, document_request_id__isnull=False)
             .exclude(status="rejected")
             .update(status="rejected", reject_reason=reject_reason)
         )
         messages.success(
             request, _("{} Document request rejected").format(updated_count)
         )
-        refreshed = htmx_refresh_document_request_container(request)
-        if refreshed is not None:
-            return refreshed
-        return HorillaRedirect(request)
+        response = htmx_refresh_document_request_container(request)
+        if response is None:
+            response = HorillaRedirect(request)
+        return with_bulk_result(
+            response, updated_count, max(len(ids) - updated_count, 0)
+        )
 
     return render(
         request, "documents/document_reject_reason.html", {"ids": ids, "form": form}
@@ -1536,26 +1578,23 @@ def view_employee_bulk_update(request):
 def save_employee_bulk_update(request):
     if request.method == "POST":
         update_fields_str = request.POST.get("update_fields", "")
-        update_fields = json.loads(update_fields_str) if update_fields_str else []
+        try:
+            update_fields = json.loads(update_fields_str) if update_fields_str else []
+        except ValueError:
+            update_fields = []
         dict_value = request.__dict__["_post"]
-        bulk_employee_ids_str = request.POST.get("bulk_employee_ids", "")
-        bulk_employee_ids = (
-            json.loads(bulk_employee_ids_str) if bulk_employee_ids_str else []
+        requested_ids = parse_posted_id_list(request.POST.get("bulk_employee_ids", ""))
+        # Only ids that exist; an unknown id is skipped, not a server error.
+        existing_ids = set(
+            Employee.objects.filter(id__in=requested_ids).values_list("id", flat=True)
         )
-        employee_list = ast.literal_eval(bulk_employee_ids)
-        for id in employee_list:
-            try:
-                employee_instance = Employee.objects.get(id=int(id))
-                employee_work_info, created = (
-                    EmployeeWorkInformation.objects.get_or_create(
-                        employee_id=employee_instance
-                    )
-                )
-                employee_bank, created = EmployeeBankDetails.objects.get_or_create(
-                    employee_id=employee_instance
-                )
-            except (ValueError, OverflowError):
-                employee_list.remove(id)
+        employee_list = [i for i in requested_ids if i in existing_ids]
+        if not employee_list:
+            messages.error(request, _("No employees selected."))
+            return redirect("/employee/employee-view/?view=list")
+        for employee_instance in Employee.objects.filter(id__in=employee_list):
+            EmployeeWorkInformation.objects.get_or_create(employee_id=employee_instance)
+            EmployeeBankDetails.objects.get_or_create(employee_id=employee_instance)
 
         for field in update_fields:
             parts = str(field).split("__")
@@ -1631,10 +1670,21 @@ def employee_view_new(request):
     work_form = EmployeeWorkInformationForm()
     bank_form = EmployeeBankDetailsForm()
     filter_obj = EmployeeFilter(queryset=Employee.objects.all())
+    additional_step = False
+    if apps.is_installed("additional_info"):
+        from additional_info.integration import has_step
+
+        additional_step = has_step(request)
     return render(
         request,
         "employee/create_form/form_view.html",
-        {"form": form, "work_form": work_form, "bank_form": bank_form, "f": filter_obj},
+        {
+            "form": form,
+            "work_form": work_form,
+            "bank_form": bank_form,
+            "f": filter_obj,
+            "additional_step": additional_step,
+        },
     )
 
 
@@ -1655,6 +1705,13 @@ def employee_view_update(request, obj_id, **kwargs):
         return HorillaRedirect(
             request, message=_("No Employee found matching the query.")
         )
+    # manager_can_enter admits anyone who manages anybody; the employee being
+    # edited must be one of the caller's reports, themselves, or the caller
+    # must hold the permission.
+    if not employees_in_scope(
+        request, [(employee or emp).id], "employee.change_employee", include_self=True
+    ):
+        return handle_no_permission(request)
 
     selected_company_id = request.session["selected_company"]
     user = Employee.objects.filter(employee_user_id=request.user).first()
@@ -1716,6 +1773,7 @@ def employee_view_update(request, obj_id, **kwargs):
         bank_form = EmployeeBankDetailsForm(
             instance=EmployeeBankDetails.objects.filter(employee_id=employee).first()
         )
+        additional_form = None
         if request.POST:
             if request.POST.get("form") == "personal":
                 form = EmployeeForm(request.POST, instance=employee)
@@ -1761,6 +1819,41 @@ def employee_view_update(request, obj_id, **kwargs):
                     instance.employee_id = employee
                     instance.save()
                     messages.success(request, _("Employee bank details updated."))
+            elif request.POST.get("form") == "additional" and apps.is_installed(
+                "additional_info"
+            ):
+                from additional_info.integration import save_form
+
+                additional_form, saved = save_form(request, employee)
+                if saved:
+                    messages.success(request, _("Employee additional info updated."))
+                    additional_form = None
+        if additional_form is None and apps.is_installed("additional_info"):
+            from additional_info.integration import edit_form
+
+            additional_form = edit_form(request, employee)
+        # Remember the page the edit form was opened from (list or a profile),
+        # so Back returns there; later requests from the form itself reuse it.
+        back_session_key = f"employee_edit_back_{obj_id}"
+        origin = request.META.get("HTTP_HX_CURRENT_URL") or request.META.get(
+            "HTTP_REFERER", ""
+        )
+        origin_parts = urlparse(origin)
+        origin_path = origin_parts.path
+        if (
+            origin
+            and origin_parts.netloc == request.get_host()
+            and not origin_path.startswith(
+                reverse("employee-view-update", kwargs={"obj_id": obj_id})
+            )
+        ):
+            origin_url = origin_path + (
+                f"?{origin_parts.query}" if origin_parts.query else ""
+            )
+            request.session[back_session_key] = origin_url
+        back_url = request.session.get(
+            back_session_key, f"{reverse('employee-view')}?view=list"
+        )
         use_edit_fragment = request.META.get("HTTP_HX_REQUEST") == "true"
         template_name = (
             "employee/update_form/form_view_fragment.html"
@@ -1769,7 +1862,9 @@ def employee_view_update(request, obj_id, **kwargs):
         )
         submitted_form = request.POST.get("form", "") if request.POST else ""
         active_tab = (
-            submitted_form if submitted_form in ("personal", "work", "bank") else ""
+            submitted_form
+            if submitted_form in ("personal", "work", "bank", "additional")
+            else ""
         )
         response = render(
             request,
@@ -1779,9 +1874,11 @@ def employee_view_update(request, obj_id, **kwargs):
                 "form": form,
                 "work_form": work_form,
                 "bank_form": bank_form,
+                "additional_form": additional_form,
                 "work_info_history": work_info_history,
                 "container_mode": container_mode,
                 "active_tab": active_tab,
+                "back_url": back_url,
             },
         )
         return response
@@ -1938,12 +2035,38 @@ def employee_create_update_personal_info(request, obj_id=None):
     """
     This method is used to update employee's personal info.
     """
+    # manager_can_enter admits anyone who manages anybody. Creating an employee
+    # (and sending the invitation) needs the add permission; updating one is
+    # limited to the caller's reports, themselves, or a holder of the permission.
+    if obj_id is None:
+        if not request.user.has_perm("employee.add_employee"):
+            return handle_no_permission(request)
+    elif not employees_in_scope(
+        request, [obj_id], "employee.change_employee", include_self=True
+    ):
+        return handle_no_permission(request)
     employee = Employee.objects.filter(id=obj_id).first()
     form = EmployeeForm(request.POST, request.FILES, instance=employee)
     if form.is_valid():
         form.save()
         if obj_id is None:
+            # Saving an employee creates an empty work information row; put the
+            # company the user is working in on it (None when "All companies"
+            # is selected), or the employee has no company until someone edits
+            # it, and drops out of the company-filtered lists.
+            company = get_session_company(request)
+            if company:
+                EmployeeWorkInformation.objects.filter(
+                    employee_id=form.instance, company_id__isnull=True
+                ).update(company_id=company)
             messages.success(request, _("New Employee Added."))
+            if send_employee_invitation(
+                form.instance, request.get_host(), request.is_secure()
+            ):
+                messages.success(
+                    request,
+                    _("Invitation sent to %(employee)s.") % {"employee": form.instance},
+                )
             form = EmployeeForm(request.POST, instance=form.instance)
             work_form = EmployeeWorkInformationForm(
                 instance=EmployeeWorkInformation.objects.filter(
@@ -1993,6 +2116,12 @@ def employee_update_work_info(request, obj_id=None):
     """
     This method is used to update employee work info
     """
+    # Work information holds the reporting manager and pay, so not even the
+    # employee themselves may change it here without the permission.
+    if not employees_in_scope(
+        request, [obj_id], "employee.change_employeeworkinformation"
+    ):
+        return handle_no_permission(request)
     employee = Employee.objects.filter(id=obj_id).first()
     form = EmployeeWorkInformationForm(
         request.POST,
@@ -2031,6 +2160,10 @@ def employee_update_bank_details(request, obj_id=None):
     """
     This method is used to render form to create employee's bank information.
     """
+    if not employees_in_scope(
+        request, [obj_id], "employee.change_employeebankdetails", include_self=True
+    ):
+        return handle_no_permission(request)
     employee = Employee.objects.filter(id=obj_id).first()
     form = EmployeeBankDetailsForm(
         request.POST,
@@ -2237,13 +2370,23 @@ def employee_delete(request, obj_id):
     try:
         view = request.POST.get("view")
         employee = Employee.objects.get(id=obj_id)
+        user = employee.employee_user_id
+        if (
+            user is not None
+            and user.is_superuser
+            and Employee.objects.filter(
+                is_active=True, employee_user_id__is_superuser=True
+            ).count()
+            <= 1
+        ):
+            messages.error(request, _("You can't delete the last superuser."))
+            return HorillaRedirect(request, fallback_url=f"/view={view}")
         if apps.is_installed("payroll"):
             if employee.contract_set.all().exists():
                 contracts = employee.contract_set.all()
                 for contract in contracts:
                     if contract.contract_status != "active":
                         contract.delete()
-        user = employee.employee_user_id
         try:
             user.delete()
         except AttributeError:
@@ -2264,41 +2407,98 @@ def employee_delete(request, obj_id):
     return HorillaRedirect(request, fallback_url=f"/view={view}")
 
 
+def _employees_blocking_delete(employee_ids):
+    """
+    Ids (out of employee_ids) that Django would refuse to delete because a
+    record points at them with on_delete=PROTECT.
+
+    Asking Django to delete them just to find out costs ~0.5s each: it walks
+    every relation before raising ProtectedError. One query per protecting
+    relation answers it for the whole selection. Non-active contracts don't
+    count, the delete removes them first.
+    """
+    blocked = set()
+    for rel in Employee._meta.related_objects:
+        if rel.on_delete is not models.PROTECT:
+            continue
+        queryset = rel.related_model._base_manager.filter(
+            **{f"{rel.field.name}__in": employee_ids}
+        )
+        if rel.related_model._meta.model_name == "contract":
+            queryset = queryset.filter(contract_status="active")
+        blocked.update(queryset.values_list(rel.field.name, flat=True).distinct())
+    return blocked
+
+
+def _delete_employees(employees):
+    """Delete the employees (and their logins); return how many went."""
+    users = [e.employee_user_id_id for e in employees if e.employee_user_id_id]
+    no_user = [e.pk for e in employees if not e.employee_user_id_id]
+    with transaction.atomic():
+        if apps.is_installed("payroll"):
+            from payroll.models.models import Contract
+
+            Contract.objects.filter(employee_id__in=[e.pk for e in employees]).exclude(
+                contract_status="active"
+            ).delete()
+        if users:
+            Employee.employee_user_id.field.related_model.objects.filter(
+                pk__in=users
+            ).delete()
+        if no_user:
+            Employee.objects.filter(pk__in=no_user).delete()
+    return len(employees)
+
+
 @login_required
 @permission_required("employee.delete_employee")
 def employee_bulk_delete(request):
     """
-    This method is used to delete set of Employee instances
+    This method is used to delete set of Employee instances.
+
+    Returns a summary instead of queueing toasts: the list is reloaded right
+    after this call and the toast pop-up was easy to miss, which left the user
+    with no feedback when nothing could be deleted.
+
+    The logged-in user's own employee is never deleted (counted as failed).
     """
     ids = json.loads(request.POST.get("ids", "[]"))
-    if not ids:
-        messages.error(request, _("No IDs provided."))
-    deleted_count = 0
-    employees = Employee.objects.filter(id__in=ids).select_related("employee_user_id")
+    selected = list(
+        Employee.objects.filter(id__in=ids).select_related("employee_user_id")
+    )
+    employees = [e for e in selected if e.employee_user_id_id != request.user.pk]
+    blocked_ids = _employees_blocking_delete([e.pk for e in employees])
+    active_superuser_count = Employee.objects.filter(
+        is_active=True, employee_user_id__is_superuser=True
+    ).count()
+
+    to_delete = []
+    # The requester's own employee is never deleted, so it counts as failed:
+    # that keeps total = deleted + failed, matching what they selected.
+    failed = len(selected) - len(employees)
     for employee in employees:
+        user = employee.employee_user_id
+        is_superuser = user is not None and user.is_superuser
+        if employee.pk in blocked_ids or (is_superuser and active_superuser_count <= 1):
+            failed += 1
+            continue
+        if is_superuser:
+            active_superuser_count -= 1
+        to_delete.append(employee)
+
+    deleted = 0
+    if to_delete:
         try:
-            if apps.is_installed("payroll"):
-                if employee.contract_set.all().exists():
-                    contracts = employee.contract_set.all()
-                    for contract in contracts:
-                        if contract.contract_status != "active":
-                            contract.delete()
-            user = employee.employee_user_id
-            user.delete()
-            deleted_count += 1
-        except Employee.DoesNotExist:
-            messages.error(request, _("Employee not found."))
+            deleted = _delete_employees(to_delete)
         except ProtectedError:
-            messages.error(
-                request, _("You cannot delete %(employee)s.") % {"employee": employee}
-            )
-    if deleted_count > 0:
-        messages.success(
-            request,
-            _("%(deleted_count)s employees deleted.")
-            % {"deleted_count": deleted_count},
-        )
-    return JsonResponse({"message": "Success"})
+            # Something not caught by the pre-check (a protect a level down):
+            # one at a time, so only the ones that really are blocked fail.
+            for employee in to_delete:
+                try:
+                    deleted += _delete_employees([employee])
+                except ProtectedError:
+                    failed += 1
+    return JsonResponse({"message": "Success", "deleted": deleted, "failed": failed})
 
 
 @login_required
@@ -2313,34 +2513,162 @@ def employee_bulk_archive(request):
     is_active = False
     if request.GET.get("is_active") == "True":
         is_active = True
+    done = failed = 0
     for employee_id in ids:
-        employee = Employee.objects.get(id=employee_id)
+        employee = Employee.objects.filter(id=employee_id).first()
+        if employee is None:
+            failed += 1
+            continue
+        user = employee.employee_user_id
+        if not is_active and user is not None and user.pk == request.user.pk:
+            # Never archive the account making the request; the rest of the
+            # selection is still processed.
+            failed += 1
+            continue
 
-        emp = Employee.objects.get(id=employee_id)
-        if emp.employee_user_id.is_superuser and emp.is_active:
-            count = 0
-            employees = Employee.objects.filter(is_active=True)
-            for super_emp in employees:
-                if super_emp.employee_user_id.is_superuser:
-                    count = count + 1
+        if user is not None and user.is_superuser and employee.is_active:
+            count = Employee.objects.filter(
+                is_active=True, employee_user_id__is_superuser=True
+            ).count()
             if count == 1:
-                messages.error(request, _("You can't archive the last superuser."))
-                return HttpResponse("<script>$('#filterEmployee').click();</script>")
+                failed += 1
+                continue
 
         employee.is_active = is_active
         if employee.get_archive_condition() is False:
             employee.save()
             employee.sync_login_access()
-            message = _("archived")
-            if is_active:
-                message = _("un-archived")
-            messages.success(
-                request,
-                _("%(employee)s is %(message)s")
-                % {"employee": employee, "message": message},
-            )
+            done += 1
         else:
-            messages.warning(request, _("Related data found for {}.").format(employee))
+            failed += 1
+    return with_bulk_result(JsonResponse({"message": "Success"}), done, failed)
+
+
+@login_required
+@permission_required("employee.change_employee")
+def employee_reset_password_admin(request, emp_id):
+    """
+    Generates a new random password for one employee and shows it once so
+    the admin can relay it manually -- the password is never emailed,
+    logged, or kept anywhere after this response.
+    """
+    employee = get_object_or_404(Employee, id=emp_id)
+    results = []
+    user = employee.employee_user_id
+    if user == request.user:
+        # Resetting your own password here would change the live
+        # credentials of the session making this request -- Django
+        # invalidates the session's auth hash on password change, logging
+        # the admin out immediately and confusingly mid-action. Route them
+        # to the normal self-service change-password flow instead.
+        messages.warning(
+            request,
+            _(
+                "You can't reset your own password here — use Change Password from your profile menu instead."
+            ),
+        )
+    elif user:
+        new_password = generate_random_password()
+        user.set_password(new_password)
+        user.is_new_employee = True
+        user.save()
+        results.append({"employee": employee, "password": new_password})
+    return render(request, "employee/reset_password_result.html", {"results": results})
+
+
+@login_required
+@permission_required("employee.change_employee")
+@require_http_methods(["POST"])
+def employee_bulk_reset_password_admin(request):
+    """
+    Generates a new random password for each selected employee and shows
+    them once -- same one-time-reveal contract as the individual action.
+    """
+    ids = json.loads(request.POST.get("ids", "[]"))
+    employees = Employee.objects.filter(id__in=ids).select_related("employee_user_id")
+    results = []
+    skipped_self = False
+    for employee in employees:
+        user = employee.employee_user_id
+        if not user:
+            continue
+        if user == request.user:
+            # Same reasoning as the individual action: changing the
+            # requesting admin's own password mid-bulk-action would
+            # invalidate their own session immediately.
+            skipped_self = True
+            continue
+        new_password = generate_random_password()
+        user.set_password(new_password)
+        user.is_new_employee = True
+        user.save()
+        results.append({"employee": employee, "password": new_password})
+    if skipped_self:
+        messages.warning(
+            request,
+            _(
+                "Your own account was skipped — use Change Password from your profile menu instead."
+            ),
+        )
+    return render(request, "employee/reset_password_result.html", {"results": results})
+
+
+@login_required
+@permission_required("employee.change_employee")
+def employee_send_invitation(request, emp_id):
+    """
+    Emails one employee a link to set their own password (reuses the same
+    token/reset-confirm flow as "forgot password"), with invitation-framed
+    copy instead of the generic reset email.
+    """
+    employee = get_object_or_404(Employee, id=emp_id)
+    if not employee.employee_user_id:
+        messages.error(request, _("This employee has no linked login account."))
+        return HorillaRedirect(request)
+    if not employee.get_mail():
+        messages.error(request, _("This employee has no email address."))
+        return HorillaRedirect(request)
+
+    sent = send_employee_invitation(employee, request.get_host(), request.is_secure())
+    if sent:
+        messages.success(
+            request, _("Invitation sent to %(employee)s.") % {"employee": employee}
+        )
+    else:
+        messages.error(
+            request,
+            _(
+                "Could not send invitation to %(employee)s. Check the mail server configuration."
+            )
+            % {"employee": employee},
+        )
+    return HorillaRedirect(request)
+
+
+@login_required
+@permission_required("employee.change_employee")
+@require_http_methods(["POST"])
+def employee_bulk_send_invitation(request):
+    """
+    Emails each selected employee an invitation link, sent asynchronously
+    so the request returns immediately regardless of selection size.
+    """
+    ids = json.loads(request.POST.get("ids", "[]"))
+    employees = list(
+        Employee.objects.filter(id__in=ids).select_related("employee_user_id")
+    )
+    if not employees:
+        messages.error(request, _("No IDs provided."))
+        return JsonResponse({"message": "Success"})
+
+    email_backend = ConfiguredEmailBackend()
+    if not email_backend.configuration:
+        messages.error(request, _("Primary mail server is not configured"))
+        return JsonResponse({"message": "Success"})
+
+    thread = InvitationMailSendThread(request, employees)
+    thread.start()
+    messages.info(request, _("Invitations are being sent in the background."))
     return JsonResponse({"message": "Success"})
 
 
@@ -2528,6 +2856,10 @@ def get_manager_in(request):
         else:
             message = _("Employee archived")
     if save:
+        # Showing the records that block an archive needs only view access; the
+        # archive / un-archive itself is the same write as employee_archive.
+        if not request.user.has_perm("employee.delete_employee"):
+            return handle_no_permission(request)
         employee.save()
         employee.sync_login_access()
         messages.success(request, message)
@@ -2593,6 +2925,10 @@ def employee_work_info_view_create(request, obj_id):
     args:
         obj_id : employee instance id
     """
+    if not employees_in_scope(
+        request, [obj_id], "employee.add_employeeworkinformation"
+    ):
+        return handle_no_permission(request)
 
     employee = Employee.objects.get(id=obj_id)
     form = EmployeeForm(instance=employee)
@@ -2631,6 +2967,12 @@ def employee_work_info_view_update(request, obj_id):
     """
 
     work_information = EmployeeWorkInformation.objects.get(id=obj_id)
+    if not employees_in_scope(
+        request,
+        [work_information.employee_id_id],
+        "employee.change_employeeworkinformation",
+    ):
+        return handle_no_permission(request)
     form = EmployeeForm(instance=work_information.employee_id)
     bank_form = EmployeeBankDetailsUpdateForm(
         instance=work_information.employee_id.employee_bank_details
@@ -2658,6 +3000,10 @@ def employee_bank_details_view_create(request, obj_id):
     args:
         obj_id : employee instance id
     """
+    if not employees_in_scope(
+        request, [obj_id], "employee.add_employeebankdetails", include_self=True
+    ):
+        return handle_no_permission(request)
     employee = Employee.objects.get(id=obj_id)
     form = EmployeeForm(instance=employee)
     bank_form = EmployeeBankDetailsUpdateForm(request.POST)
@@ -2687,6 +3033,15 @@ def employee_bank_details_view_update(request, obj_id):
     This method is used to update employee bank details.
     """
     employee_bank_instance = EmployeeBankDetails.objects.get(id=obj_id)
+    # The account salary is paid into: the same rule as the API fix for
+    # GHSA-39gq-9wwx-p8hx, applied to the web route.
+    if not employees_in_scope(
+        request,
+        [employee_bank_instance.employee_id_id],
+        "employee.change_employeebankdetails",
+        include_self=True,
+    ):
+        return handle_no_permission(request)
     form = EmployeeForm(instance=employee_bank_instance.employee_id)
     work_form = EmployeeWorkInformationUpdateForm(
         instance=employee_bank_instance.employee_id.employee_work_info
@@ -2759,7 +3114,7 @@ def employee_import(request):
                     user = HorillaUser.objects.create_user(
                         username=email,
                         email=email,
-                        password=str(phone).strip(),
+                        password=generate_random_password(),
                         is_superuser=False,
                     )
                     employee = Employee()
@@ -2779,11 +3134,11 @@ def employee_import(request):
 
     """
         )
-    data_frame = pd.DataFrame(columns=["employee_full_name", "email", "phone"])
+    data_frame = import_template_frame("employee")
     # Export the DataFrame to an Excel file
     response = HttpResponse(content_type="application/ms-excel")
     response["Content-Disposition"] = 'attachment; filename="employee_template.xlsx"'
-    data_frame.to_excel(response, index=False)
+    write_import_xlsx(data_frame, response)
     return response
 
 
@@ -2866,6 +3221,7 @@ def work_info_import_file(request):
             "Date Joining",
             "Basic Salary",
             "Salary Hour",
+            "CTC",
             "Contract End Date",
             "Company",
         ]
@@ -2873,7 +3229,7 @@ def work_info_import_file(request):
 
     response = HttpResponse(content_type="application/ms-excel")
     response["Content-Disposition"] = 'attachment; filename="work_info_template.xlsx"'
-    data_frame.to_excel(response, index=False)
+    write_import_xlsx(data_frame, response)
     return response
 
 
@@ -2921,7 +3277,7 @@ def work_info_import(request):
                     {"error_message": error_message},
                 )
             success_list, error_list, created_count = process_employee_records(
-                cleaned_data_frame
+                cleaned_data_frame, get_session_company(request)
             )
             if success_list:
                 try:
@@ -2963,10 +3319,10 @@ def work_info_import(request):
                 _("%(created_count)s employees created.")
                 % {"created_count": created_count},
             )
-            result = render_to_string("import_popup.html", context)
+            result = render_to_string("employee/employee_import_result.html", context)
             result += """
                         <script>
-                            $('#objectCreateModalTarget').css('max-width', '410px');
+                            $('#objectCreateModalTarget').css('max-width', '440px');
                         </script>
                     """
             return HttpResponse(result)
@@ -3022,15 +3378,54 @@ def work_info_export(request):
     if not selected_fields:
         selected_fields = form.fields["selected_fields"].initial
         id_list = json.loads(request.GET.get("ids", "[]"))
-        employees = Employee.objects.filter(id__in=id_list)
+        # Select by id from the scoped set, not from every employee.
+        employees = filtersubordinatesemployeemodel(
+            request, Employee.objects.all(), "employee.view_employee"
+        ).filter(id__in=id_list)
 
-    prefetch_fields = list(set(f.split("__")[0] for f in selected_fields if "__" in f))
+    # Rows ticked in the employee list (the Export modal's instance_ids):
+    # export exactly those, on top of whatever filter was applied.
+    instance_ids = request.GET.get("instance_ids")
+    if instance_ids:
+        with contextlib.suppress(ValueError, SyntaxError):
+            instance_ids = ast.literal_eval(instance_ids)
+            if instance_ids:
+                employees = employees.filter(pk__in=instance_ids)
+
+    # The additional fields the export may carry, as ``{column value: field}``.
+    info_fields = {}
+    if apps.is_installed("additional_info"):
+        from additional_info.integration import export_fields
+
+        info_fields = {
+            column: field
+            for column, field in export_fields().items()
+            if column in selected_fields
+        }
+
+    prefetch_fields = list(
+        set(
+            f.split("__")[0]
+            for f in selected_fields
+            if "__" in f and f not in info_fields
+        )
+    )
     if prefetch_fields:
         employees = employees.select_related(*prefetch_fields)
 
-    for value, key in excel_columns:
-        if value in selected_fields:
-            selected_columns.append((value, key))
+    excel_columns_map = dict(excel_columns)
+    excel_columns_map.update(
+        {column: field.label for column, field in info_fields.items()}
+    )
+    used_names = set()
+    for value in selected_fields:
+        if value in excel_columns_map:
+            name = str(excel_columns_map[value])
+            # A column is keyed by its heading, so two with one heading would overwrite each other.
+            while name in used_names:
+                name = f"{name} (2)"
+            used_names.add(name)
+            selected_columns.append((value, name))
 
     date_format = "YYYY-MM-DD"
     user = request.user
@@ -3043,8 +3438,19 @@ def work_info_export(request):
                 date_format = company.date_format
 
     employees_data = {column_name: [] for _, column_name in selected_columns}
+    employees = list(employees)
+    info_cells = {}
+    if info_fields:
+        from additional_info.integration import export_cells
+
+        info_cells = export_cells([e.pk for e in employees], info_fields, request)
     for employee in employees:
         for column_value, column_name in selected_columns:
+            if column_value in info_fields:
+                employees_data[column_name].append(
+                    info_cells.get(employee.pk, {}).get(column_value, "")
+                )
+                continue
             if column_value in field_overrides:
                 column_value = field_overrides[column_value]
 
@@ -3078,12 +3484,25 @@ def work_info_export(request):
                 data = _("No")
 
             employees_data[column_name].append(data)
-    data_frame = pd.DataFrame(data=employees_data)
-    response = HttpResponse(content_type="application/ms-excel")
-    response["Content-Disposition"] = 'attachment; filename="employee_export.xlsx"'
-    data_frame.to_excel(response, index=False)
+    headers = list(employees_data)
+    if not headers:
+        return HttpResponseBadRequest(_("Select at least one column to export."))
+    rows = [list(row) for row in zip(*employees_data.values())]
 
-    return response
+    # The standard export file's styled header over the rows, without the title block: this is a
+    # list of employees to work with, and every column is as wide as it needs to be.
+    from horilla.horilla_middlewares import ExportOptionsMiddleware
+    from horilla_views.views import render_export_file
+
+    file_name = (
+        ExportOptionsMiddleware._clean_name(
+            request.GET.get("hlv_export_name")
+            or request.POST.get("hlv_export_name")
+            or ""
+        )
+        or "employee_export"
+    )
+    return render_export_file(request, "xlsx", file_name, headers, rows, titled=False)
 
 
 def birthday():
@@ -3204,8 +3623,8 @@ def joining_week_count(request):
         Candidate = get_horilla_model_class(app_label="recruitment", model="candidate")
         newbies_week = Candidate.objects.filter(
             joining_date__range=[
-                date.today() - timedelta(days=date.today().weekday()),
-                date.today() + timedelta(days=6 - date.today().weekday()),
+                week_start(date.today()),
+                week_start(date.today()) + timedelta(days=6),
             ],
             is_active=True,
             hired=True,
@@ -3221,7 +3640,7 @@ def leave_today_count(request):
         LeaveRequest = get_horilla_model_class(app_label="leave", model="leaverequest")
         leave_today = LeaveRequest.objects.filter(
             Q(start_date__lte=date.today(), end_date__gte=date.today()),
-            status="approved",
+            status__in=["approved", "cancel_requested"],
             is_active=True,
         ).count()
     return HttpResponse(leave_today)
@@ -3248,6 +3667,10 @@ def dashboard_employee(request):
             },
         ],
         "labels": labels,
+        # Stable, untranslated series keys. Consumers used to derive slice
+        # colours and the drill-down filter from the label text, which only
+        # works while the UI is English.
+        "keys": ["active", "inactive"],
     }
     return JsonResponse(response)
 
@@ -3272,10 +3695,6 @@ def dashboard_employee_gender(request):
             },
         ],
         "labels": labels,
-        # Stable, untranslated series keys. Consumers used to derive slice
-        # colours and the drill-down filter from the label text, which only
-        # works while the UI is English.
-        "keys": ["active", "inactive"],
     }
     return JsonResponse(response)
 
@@ -3388,7 +3807,7 @@ def note_tab(request, pk):
         messages.error(request, _("Employee not found."))
         return HorillaRedirect(request)
     notes = EmployeeNote.objects.filter(employee_id=pk).order_by("-id")
-    notes = paginator_qry(notes, request.GET.get("page"))
+    notes = HorillaPaginator(notes, 10).get_page(request.GET.get("page"))
 
     return render(
         request,
@@ -3445,6 +3864,8 @@ def add_note(request, emp_id=None):
     if not employee_obj:
         messages.error(request, _("Employee not found."))
         return HorillaRedirect(request)
+    if not employees_in_scope(request, [emp_id], "employee.add_employeenote"):
+        return handle_no_permission(request)
 
     form = EmployeeNoteForm(initial={"employee_id": emp_id})
     if request.method == "POST":
@@ -3486,6 +3907,10 @@ def employee_note_update(request, note_id):
         return HorillaRedirect(
             request, message=_("No Employee Note found matching the query.")
         )
+    if not employees_in_scope(
+        request, [note.employee_id_id], "employee.change_employeenote"
+    ):
+        return handle_no_permission(request)
 
     form = EmployeeNoteForm(instance=note)
     if request.POST:
@@ -3522,6 +3947,10 @@ def employee_note_delete(request, note_id):
         return HorillaRedirect(
             request, message=_("No Employee Note found matching the query.")
         )
+    if not employees_in_scope(
+        request, [note.employee_id_id], "employee.delete_employeenote"
+    ):
+        return handle_no_permission(request)
 
     emp_id = note.employee_id.id
     note.delete()
@@ -3542,6 +3971,8 @@ def add_more_employee_files(request, note_id):
     if not note:
         messages.error(request, _("Note not found."))
         return HorillaRedirect(request)
+    if not employees_in_scope(request, [note.employee_id_id], "employee.add_notefiles"):
+        return handle_no_permission(request)
     employee_id = note.employee_id.id
 
     if request.method == "POST":
@@ -3575,6 +4006,12 @@ def delete_employee_note_file(request, note_file_id):
     """
     file = NoteFiles.objects.filter(id=note_file_id).first()
     if file:
+        # A file belongs to a note about an employee; that employee must be in
+        # the caller's scope. A file on no note needs the permission.
+        note = EmployeeNote.objects.filter(note_files=file).first()
+        owner = note.employee_id_id if note else None
+        if not employees_in_scope(request, [owner], "employee.delete_notefiles"):
+            return handle_no_permission(request)
         file.delete()
     return HttpResponse()
 
@@ -3698,7 +4135,6 @@ def bonus_points_history_tab(request, pk):
 
 
 @login_required
-@manager_can_enter(perm="employee.add_bonuspoint")
 def add_bonus_points(request, emp_id):
     """
     This function is used to add bonus points to an employee
@@ -3709,6 +4145,16 @@ def add_bonus_points(request, emp_id):
 
     Returns: returns add_points form
     """
+    from base.methods import check_manager
+
+    # The permission, or being this employee's reporting manager. Managing
+    # someone else is not enough, and the employee cannot add their own points.
+    employee = Employee.objects.filter(id=emp_id).first()
+    if not (
+        request.user.has_perm("employee.add_bonuspoint")
+        or (employee and check_manager(request.user.employee_get, employee))
+    ):
+        return render(request, "no_perm.html")
 
     bonus_point = BonusPoint.find(emp_id)
     if not bonus_point:
@@ -4176,15 +4622,21 @@ def employee_get_mail_log(request, pk=None):
     """
     This method is used to track mails sent along with the status
     """
-    employee = Employee.objects.filter(id=pk).first() if pk else None
+    employee = None
+    if pk:
+        employee = filtersubordinatesemployeemodel(
+            request, Employee.objects.filter(id=pk), "employee.view_employee"
+        ).first()
     if not employee:
         messages.error(request, _("Employee not found."))
         return HorillaRedirect(request)
-    tracked_mails = EmailLog.objects.filter(to__icontains=employee.email)
+    tracked_mails = EmailLog.objects.none()
+    if employee.email:
+        tracked_mails = EmailLog.objects.filter(to__iexact=employee.email)
     try:
         if employee.employee_work_info and employee.employee_work_info.email:
             tracked_mails = tracked_mails | EmailLog.objects.filter(
-                to__icontains=employee.employee_work_info.email
+                to__iexact=employee.employee_work_info.email
             )
         tracked_mails = tracked_mails.order_by("-created_at")
 

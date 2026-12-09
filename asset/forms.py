@@ -23,9 +23,10 @@ from asset.models import (
     AssetLot,
     AssetReport,
     AssetRequest,
+    AssetServiceRequest,
 )
 from base.forms import ModelForm
-from base.methods import reload_queryset
+from base.methods import export_field_label, reload_queryset
 from employee.forms import MultipleFileField
 from employee.models import Employee
 from horilla.horilla_middlewares import _thread_locals
@@ -48,6 +49,10 @@ class AssetForm(ModelForm):
     """
 
     class Meta:
+        """
+        Metadata options for the AssetForm.
+        """
+
         model = Asset
         fields = "__all__"
         exclude = ["is_active", "owner"]
@@ -78,7 +83,14 @@ class AssetForm(ModelForm):
             "asset_lot_number_id": _("Batch Number"),
         }
 
+    cols = {
+        "asset_description": 12,
+    }
+
     def __init__(self, *args, **kwargs):
+        """
+        Set up batch-number choices and per-field widget ids for the AssetForm.
+        """
         request = getattr(_thread_locals, "request", None)
         instance = kwargs.get("instance")
 
@@ -109,8 +121,13 @@ class AssetForm(ModelForm):
                 batch_no_choices.append(("create", _("Create new batch number")))
 
             self.fields["asset_lot_number_id"].choices = batch_no_choices
+        self.fields["asset_description"] = self.fields.pop("asset_description")
 
     def clean(self):
+        """
+        Reject an asset_status change on an in-use asset, and reject a duplicate
+        asset_tracking_id.
+        """
         instance = self.instance
         prev_instance = Asset.objects.filter(id=instance.pk).first()
         if instance.pk:
@@ -142,6 +159,10 @@ class AssetItemForm(forms.ModelForm):
     """
 
     class Meta:
+        """
+        Metadata options for the AssetItemForm.
+        """
+
         model = AssetItem
         fields = ["tracking_id", "status"]
         widgets = {
@@ -150,6 +171,9 @@ class AssetItemForm(forms.ModelForm):
         }
 
     def __init__(self, *args, **kwargs):
+        """
+        Restrict the status choices so "In use" can only be kept, never hand-set.
+        """
         super().__init__(*args, **kwargs)
         current_status = self.instance.status if self.instance.pk else None
         # "In use" only ever comes from an actual assignment - never hand-set here.
@@ -330,6 +354,10 @@ class AssetRequestForm(ModelForm):
         }
 
     def __init__(self, *args, **kwargs):
+        """
+        Scope the requested_employee_id choices to the requesting user unless
+        they have asset.add_assetrequest.
+        """
         # user = kwargs.pop("user", None)
         request = getattr(_thread_locals, "request", None)
         user = request.user
@@ -366,6 +394,10 @@ class AssetAllocationForm(ModelForm):
     }
 
     def __init__(self, *args, **kwargs):
+        """
+        Scope asset_id to the currently available assets and default
+        assigned_by_employee_id to the requesting user.
+        """
         request = getattr(_thread_locals, "request", None)
         user = request.user
         super(AssetAllocationForm, self).__init__(*args, **kwargs)
@@ -376,7 +408,6 @@ class AssetAllocationForm(ModelForm):
         self.fields["assign_images"] = MultipleFileField(
             label=_("Assign Condition Images")
         )
-        self.fields["assign_images"].required = True
 
         asset = None
         submitted_asset_id = self.data.get("asset_id") if self.data else None
@@ -400,11 +431,29 @@ class AssetAllocationForm(ModelForm):
             }
         )
 
+        if self.instance.pk:
+            self.fields["asset_id"].queryset = Asset.objects.filter(
+                pk=self.instance.asset_id_id
+            )
+            self.fields["asset_item_id"].queryset = AssetItem.objects.filter(
+                pk=self.instance.asset_item_id_id
+            )
+            for field_name in ("asset_id", "asset_item_id"):
+                self.fields[field_name].disabled = True
+            if not self.instance.asset_item_id_id:
+                self.fields["asset_item_id"].widget = forms.HiddenInput()
+            for attr in ("hx-target", "hx-include", "hx-trigger", "hx-swap", "hx-get"):
+                self.fields["asset_id"].widget.attrs.pop(attr, None)
+
     def clean(self):
+        """
+        Auto-pick the sole available asset item when one isn't chosen, and
+        validate that a chosen item belongs to the chosen asset.
+        """
         cleaned_data = super().clean()
         asset = cleaned_data.get("asset_id")
         asset_item = cleaned_data.get("asset_item_id")
-        if asset:
+        if asset and not self.instance.pk:
             if not asset_item:
                 available_items = asset.asset_items.filter(status="Available")
                 if available_items.count() == 1:
@@ -440,6 +489,8 @@ class AssetAllocationForm(ModelForm):
         exclude = [
             "return_date",
             "return_condition",
+            "return_status",
+            "return_request",
             "assigned_date",
             "return_images",
             "assign_images",
@@ -506,7 +557,22 @@ class AssetReturnForm(ModelForm):
         self.fields["return_images"] = MultipleFileField(
             label=_("Return Condition Images")
         )
-        self.fields["return_images"].required = True
+        # Required unless the asset is reported Lost: there is nothing to
+        # photograph then. The browser-side "required" is toggled in the
+        # template; clean() below enforces it on the server.
+        self.fields["return_images"].required = False
+        self.fields["return_images"].widget.attrs["required"] = "required"
+
+    def clean(self):
+        """
+        Require return_images unless the asset is being reported Lost.
+        """
+        cleaned_data = super().clean()
+        if cleaned_data.get("return_status") != "Lost" and not (
+            self.files and self.files.getlist("return_images")
+        ):
+            self.add_error("return_images", _("This field is required."))
+        return cleaned_data
 
     def clean_return_date(self):
         """
@@ -527,6 +593,96 @@ class AssetReturnForm(ModelForm):
             raise forms.ValidationError(_("Return date cannot be in the future."))
 
         return return_date
+
+
+class AssetServiceRequestForm(ModelForm):
+    """
+    A Django ModelForm to raise a service request against an active asset
+    allocation: an employee's own allocations, or any allocation for users
+    with asset.change_assetassignment.
+    """
+
+    cols = {"issue_description": 12, "assignment_id": 12}
+
+    class Meta:
+        """
+        Metadata options for the AssetServiceRequestForm.
+        """
+
+        model = AssetServiceRequest
+        fields = ["assignment_id", "issue_description"]
+        widgets = {
+            "assignment_id": forms.HiddenInput(),
+            "issue_description": forms.Textarea(
+                attrs={
+                    "class": "oh-input oh-input--textarea oh-input--block",
+                    "rows": 3,
+                    "cols": 40,
+                    "placeholder": _(
+                        "The laptop screen flickers and shuts down randomly."
+                    ),
+                }
+            ),
+        }
+
+    def __init__(self, *args, **kwargs):
+        """
+        Scope the assignment_id queryset to the requesting employee's own
+        allocations, unless they have asset.change_assetassignment.
+        """
+        request = getattr(_thread_locals, "request", None)
+        employee = request.user.employee_get
+        super().__init__(*args, **kwargs)
+        if request.user.has_perm("asset.change_assetassignment"):
+            if not request.GET.get("assignment_id"):
+                self.fields["assignment_id"].widget = forms.Select(
+                    attrs={"class": "oh-select oh-select-2 w-100"}
+                )
+                self.fields["assignment_id"].label = _("Asset")
+                self.fields["assignment_id"].label_from_instance = (
+                    lambda obj: f"{obj.asset_id} - {obj.assigned_to_employee_id}"
+                )
+            self.fields["assignment_id"].queryset = AssetAssignment.objects.filter(
+                return_date__isnull=True
+            ).select_related("asset_id", "assigned_to_employee_id")
+        else:
+            self.fields["assignment_id"].queryset = AssetAssignment.objects.filter(
+                assigned_to_employee_id=employee, return_date__isnull=True
+            )
+
+        assignment_id = None
+        if self.data:
+            assignment_id = self.data.get("assignment_id")
+        elif request and request.GET.get("assignment_id"):
+            assignment_id = request.GET.get("assignment_id")
+        if assignment_id:
+            self.fields["assignment_id"].initial = assignment_id
+
+    def clean_assignment_id(self):
+        """
+        Reject an assignment that already has an open service request.
+        """
+        assignment = self.cleaned_data.get("assignment_id")
+        if (
+            assignment
+            and AssetServiceRequest.objects.filter(
+                assignment_id=assignment, status__in=["Requested", "In Progress"]
+            ).exists()
+        ):
+            raise ValidationError(
+                _("There is already an open service request for this asset.")
+            )
+        return assignment
+
+    def save(self, commit=True):
+        """
+        Derive requested_employee_id from the assignment before saving.
+        """
+        instance = super().save(commit=False)
+        instance.requested_employee_id = instance.assignment_id.assigned_to_employee_id
+        if commit:
+            instance.save()
+        return instance
 
 
 class AssetBatchForm(ModelForm):
@@ -559,6 +715,10 @@ class AssetReassignForm(ModelForm):
     """
 
     class Meta:
+        """
+        Metadata options for the AssetReassignForm.
+        """
+
         model = AssetAssignment
         fields = ["asset_id"]
         labels = {"asset_id": _("Replacement Asset")}
@@ -567,6 +727,9 @@ class AssetReassignForm(ModelForm):
         }
 
     def __init__(self, *args, **kwargs):
+        """
+        Scope asset_id to available assets in the same category as the current one.
+        """
         super().__init__(*args, **kwargs)
         if self.instance and self.instance.pk:
             self.fields["asset_id"].queryset = (
@@ -589,7 +752,7 @@ _ASSET_HISTORY_EXPORT_EXCLUDED = {
 }
 
 _asset_history_field_choices = [
-    (field.name, field.verbose_name)
+    (field.name, export_field_label(field.verbose_name))
     for field in AssetAssignment._meta.get_fields()
     if hasattr(field, "verbose_name")
     and field.name not in _ASSET_HISTORY_EXPORT_EXCLUDED

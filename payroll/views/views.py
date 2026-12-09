@@ -53,7 +53,7 @@ from payroll.forms.component_forms import (
     PayrollSettingsForm,
     PayslipAutoGenerateForm,
 )
-from payroll.methods.methods import paginator_qry, save_payslip
+from payroll.methods.methods import get_total_calendar_days, paginator_qry, save_payslip
 from payroll.models.models import (
     Contract,
     FilingStatus,
@@ -64,6 +64,7 @@ from payroll.models.models import (
     ReimbursementFile,
     ReimbursementrequestComment,
 )
+from payroll.models.payroll_batch import PayrollBatch
 from payroll.models.tax_models import PayrollSettings
 
 # Create your views here.
@@ -98,16 +99,16 @@ def contract_create(request):
                 )
                 return response
             return redirect("view-contract")
-    template_name = (
-        "payroll/common/form_fragment.html" if is_htmx else "payroll/common/form.html"
-    )
     return render(
         request,
-        template_name,
+        "payroll/common/form_modal.html" if is_htmx else "payroll/common/form.html",
         {
             "form": form,
             "post_url": request.get_full_path(),
             "back_url": reverse("contract-filter"),
+            "in_modal": is_htmx,
+            "form_target": "#relatedObjectModalBody",
+            "modal_title": _("Contract"),
         },
     )
 
@@ -147,16 +148,17 @@ def contract_update(request, contract_id, **kwargs):
                 )
                 return response
             return redirect(reverse("view-contract"))
-    template_name = (
-        "payroll/common/form_fragment.html" if is_htmx else "payroll/common/form.html"
-    )
+    in_modal = is_htmx or bool(request.GET.get("modal"))
     return render(
         request,
-        template_name,
+        "payroll/common/form_modal.html" if in_modal else "payroll/common/form.html",
         {
             "form": contract_form,
             "post_url": request.get_full_path(),
             "back_url": reverse("contract-filter"),
+            "in_modal": in_modal,
+            "form_target": "#relatedObjectModalBody",
+            "modal_title": _("Contract"),
         },
     )
 
@@ -295,7 +297,11 @@ def contract_delete(request, contract_id):
 
     """
     try:
-        Contract.objects.get(id=contract_id).delete()
+        contract = Contract.objects.get(id=contract_id)
+        if contract.contract_status != "draft":
+            messages.error(request, _("Only a draft contract can be deleted."))
+            return HorillaRedirect(request)
+        contract.delete()
         messages.success(request, _("Contract deleted"))
         request_path = request.path.split("/")
         if "delete-contract-modal" in request_path:
@@ -521,7 +527,9 @@ def update_payslip_status(request, payslip_id):
     payslip = Payslip.objects.filter(id=payslip_id).first()
     if not payslip:
         return HorillaRedirect(request, message=_("Payslip not found."))
-    if payslip:
+    if payslip and payslip.status_locked and status != payslip.status:
+        messages.error(request, payslip.status_lock_message)
+    elif payslip:
         payslip.status = status
         payslip.save()
         messages.success(request, _("Payslip status updated"))
@@ -538,6 +546,7 @@ def update_payslip_status(request, payslip_id):
     data["json_data"]["employee"] = payslip.employee_id.id
     data["json_data"]["payslip"] = payslip.id
     data["instance"] = payslip
+    data["total_calendar_days"] = get_total_calendar_days(data)
     return render(request, "payroll/payslip/individual_payslip_summery.html", data)
 
 
@@ -553,11 +562,24 @@ def update_payslip_status_no_id(request):
         ids = json.loads(ids_json)
         status = request.POST["status"]
         slips = Payslip.objects.filter(id__in=ids)
+        # Payslips in an approved or paid batch are moved by the batch, not one by one.
+        locked = slips.filter(
+            payroll_batch__status__in=PayrollBatch.PAYSLIP_STATUS_LOCKED
+        )
+        skipped = locked.count()
+        slips = slips.exclude(pk__in=locked.values("pk"))
+        updated = slips.count()
         slips.update(status=status)
         message = {
             "type": "success",
-            "message": f"{slips.count()} Payslips status updated.",
+            "message": f"{updated} Payslips status updated.",
         }
+        if skipped:
+            message = {
+                "type": "warning" if updated else "error",
+                "message": f"{updated} Payslips status updated. {skipped} left as they are: "
+                "their batch is approved or paid.",
+            }
     return JsonResponse(message)
 
 
@@ -615,6 +637,10 @@ def view_payslip_pdf(request, payslip_id):
             data["month_end_name"] = month_end_name
             data["formatted_start_date"] = formatted_start_date
             data["formatted_end_date"] = formatted_end_date
+            # Every day in the period, week offs and holidays included --
+            # "working_days" excludes those, which reads as though paid days
+            # are being counted against a smaller month than the one shown.
+            data["total_calendar_days"] = (end_date - start_date).days + 1
             data["employee"] = payslip.employee_id
             data["payslip"] = payslip
             data["json_data"] = data.copy()
@@ -664,6 +690,8 @@ def view_created_payslip(request, payslip_id, **kwargs):
         data["json_data"]["employee"] = payslip.employee_id.id
         data["json_data"]["payslip"] = payslip.id
         data["instance"] = payslip
+        data["total_calendar_days"] = get_total_calendar_days(data)
+        data["company"] = Company.objects.filter(hq=True).first()
         return render(request, "payroll/payslip/individual_payslip.html", data)
     return render(request, "404.html")
 
@@ -676,15 +704,26 @@ def delete_payslip(request, payslip_id):
     Args:
         payslip_id (int): Payslip model instance id
     """
+    from payroll.models.payroll_batch import PayrollBatch
+
     from .component_views import filter_payslip
 
+    batch_id = None
     try:
-        Payslip.objects.get(id=payslip_id).delete()
-        messages.success(request, _("Payslip deleted"))
+        payslip = Payslip.objects.get(id=payslip_id)
+        batch_id = payslip.payroll_batch_id
+        if payslip.status == "paid":
+            messages.error(request, _("A paid payslip cannot be deleted."))
+        else:
+            payslip.delete()
+            messages.success(request, _("Payslip deleted"))
     except Payslip.DoesNotExist:
         messages.error(request, _("Payslip not found."))
     except ProtectedError:
         messages.error(request, _("Something went wrong"))
+    # Its last payslip takes the batch with it, so a batch page has nothing left to reload.
+    if batch_id and not PayrollBatch._base_manager.filter(pk=batch_id).exists():
+        return HorillaRedirect(request, reverse("payroll-batch-home"))
     if request.headers.get("HX-Request"):
         response = HttpResponse("", status=200)
         response["HX-Trigger"] = json.dumps(
@@ -759,6 +798,7 @@ def view_payroll_dashboard(request):
 
 
 @login_required
+@permission_required("payroll.view_payslip")
 def dashboard_employee_chart(request):
     """
     payroll dashboard employee chart data
@@ -843,6 +883,7 @@ def dashboard_employee_chart(request):
 
 
 @login_required
+@permission_required("payroll.view_payslip")
 def payslip_details(request):
     """
     payroll dashboard payslip details data
@@ -866,6 +907,7 @@ def payslip_details(request):
 
 
 @login_required
+@permission_required("payroll.view_payslip")
 def dashboard_department_chart(request):
     """
     payroll dashboard department chart data
@@ -965,6 +1007,7 @@ def contract_ending(request):
 
 
 @login_required
+@permission_required("payroll.view_payslip")
 def payslip_export(request):
     """
     payroll dashboard exporting to excell data
@@ -1363,6 +1406,14 @@ def payslip_bulk_delete(request):
     for id in ids:
         try:
             payslip = Payslip.objects.get(id=id)
+            if payslip.status == "paid":
+                messages.error(
+                    request,
+                    _("{payslip} is paid and cannot be deleted.").format(
+                        payslip=payslip
+                    ),
+                )
+                continue
             period = f"{payslip.start_date} to {payslip.end_date}"
             payslip.delete()
             messages.success(
@@ -1440,13 +1491,21 @@ def contract_bulk_delete(request):
     for id in ids:
         try:
             contract = Contract.objects.get(id=id)
+            if contract.contract_status != "draft":
+                messages.error(
+                    request,
+                    _("{contract} is not a draft and cannot be deleted.").format(
+                        contract=contract
+                    ),
+                )
+                continue
             name = f"{contract.contract_name}"
             contract.delete()
             messages.success(
                 request,
                 _("{name} deleted.").format(name=name),
             )
-        except Payslip.DoesNotExist:
+        except Contract.DoesNotExist:
             messages.error(request, _("Contract not found."))
         except ProtectedError:
             messages.error(
@@ -1506,6 +1565,11 @@ def generate_payslip_pdf(template_path, context, html=False):
             html_to_pdf(html_content), content_type="application/pdf"
         )
         response["Content-Disposition"] = "inline; filename=payslip.pdf"
+        # Every payslip is served from the same URL shape (no per-render
+        # query string/ETag), so without this the browser can reuse a
+        # previously cached PDF -- stale company/logo info included -- for
+        # what looks like a fresh request.
+        response["Cache-Control"] = "no-store, no-cache, must-revalidate"
         return response
     except Exception as e:
         return HttpResponse(f"Error generating PDF: {str(e)}", status=500)
@@ -1574,6 +1638,9 @@ def payslip_pdf(request, id):
                     "month_end_name": end_date.strftime("%B %d, %Y"),
                     "formatted_start_date": formatted_start_date,
                     "formatted_end_date": formatted_end_date,
+                    # Every day in the period, week offs and holidays
+                    # included -- "working_days" excludes those.
+                    "total_calendar_days": (end_date - start_date).days + 1,
                     "employee": payslip.employee_id,
                     "payslip": payslip,
                     "json_data": data.copy(),

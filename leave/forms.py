@@ -3,6 +3,7 @@ This module provides Horilla ModelForms for creating and managing leave-related 
 including leave type, leave request, leave allocation request, holidays and company leaves.
 """
 
+import json
 import re
 import uuid
 from datetime import date, datetime
@@ -16,8 +17,12 @@ from django.template.loader import render_to_string
 from django.utils.translation import gettext_lazy as _
 
 from base.forms import ModelForm as BaseModelForm
-from base.methods import filtersubordinatesemployeemodel, reload_queryset
-from base.models import CompanyLeaves, Holidays
+from base.methods import (
+    export_field_label,
+    filtersubordinatesemployeemodel,
+    reload_queryset,
+)
+from base.models import CompanyLeaves, Holidays, JobPosition
 from employee.filters import EmployeeFilter
 from employee.forms import MultipleFileField
 from employee.models import Employee
@@ -27,7 +32,7 @@ from horilla_views.generic.cbv.views import HorillaFormView
 from horilla_widgets.forms import HorillaForm, HorillaModelForm
 from horilla_widgets.widgets.horilla_multi_select_field import HorillaMultiSelectField
 from horilla_widgets.widgets.select_widgets import HorillaMultiSelectWidget
-from leave.methods import get_leave_day_attendance
+from leave.methods import exclude_disabled_compensatory_leave, get_leave_day_attendance
 from leave.models import (
     AvailableLeave,
     LeaveAllocationRequest,
@@ -122,6 +127,8 @@ class ConditionForm(forms.ModelForm):
                 field.widget.attrs.update(
                     {"class": "oh-input w-100", "placeholder": field.label}
                 )
+                if isinstance(widget, forms.NumberInput):
+                    field.widget.attrs.setdefault("min", 0)
             elif isinstance(widget, (forms.Textarea)):
                 field.widget.attrs.update(
                     {
@@ -158,6 +165,10 @@ class LeaveTypeAdminForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
+        for field in self.fields.values():
+            if isinstance(field.widget, forms.NumberInput):
+                field.widget.attrs.setdefault("min", 0)
+
         if f := self.fields.get("company_id"):
             from horilla_widgets.forms import default_select_option_template
 
@@ -191,6 +202,10 @@ class LeaveTypeForm(ConditionForm):
             cleaned_data["reset_based"] = "yearly"
             cleaned_data["reset_month"] = "1"
             cleaned_data["reset_day"] = "1"
+        elif cleaned_data.get("count") is not None:
+            # The form asks for "Total Days" only: the number is days, whatever unit an older record kept.
+            cleaned_data["period_in"] = "day"
+            cleaned_data["total_days"] = cleaned_data["count"]
 
         payment_type = cleaned_data.get("payment_type")
         payment_percentage = cleaned_data.get("payment_percentage")
@@ -207,6 +222,40 @@ class LeaveTypeForm(ConditionForm):
                 )
         elif payment_type and payment_type != "custom":
             cleaned_data["payment_percentage"] = None
+
+        carryforward_type = cleaned_data.get("carryforward_type")
+        if cleaned_data.get("reset") and carryforward_type == "carryforward expire":
+            method = cleaned_data.get("carryforward_expiry_method")
+            if method == "first_expiry_date":
+                if not cleaned_data.get("carryforward_expire_date"):
+                    self.add_error(
+                        "carryforward_expire_date",
+                        _("First expiry date is required for this expiry method."),
+                    )
+                if not cleaned_data.get("carryforward_expire_in"):
+                    self.add_error(
+                        "carryforward_expire_in",
+                        _("Expiry duration is required to schedule the next expiry."),
+                    )
+            elif method == "assignment_date":
+                if not cleaned_data.get("carryforward_expire_in"):
+                    self.add_error(
+                        "carryforward_expire_in",
+                        _("Expiry duration is required for this expiry method."),
+                    )
+            if (
+                cleaned_data.get("carryforward_expire_in") is not None
+                and cleaned_data["carryforward_expire_in"] <= 0
+            ):
+                self.add_error(
+                    "carryforward_expire_in",
+                    _("Expiry duration must be greater than zero."),
+                )
+            if not cleaned_data.get("carryforward_expire_period"):
+                self.add_error(
+                    "carryforward_expire_period",
+                    _("Expiry period is required."),
+                )
 
         return cleaned_data
 
@@ -264,6 +313,10 @@ class UpdateLeaveTypeForm(ConditionForm):
             cleaned_data["reset_based"] = "yearly"
             cleaned_data["reset_month"] = "1"
             cleaned_data["reset_day"] = "1"
+        elif cleaned_data.get("count") is not None:
+            # The form asks for "Total Days" only: the number is days, whatever unit an older record kept.
+            cleaned_data["period_in"] = "day"
+            cleaned_data["total_days"] = cleaned_data["count"]
 
         payment_type = cleaned_data.get("payment_type")
         payment_percentage = cleaned_data.get("payment_percentage")
@@ -281,10 +334,67 @@ class UpdateLeaveTypeForm(ConditionForm):
         elif payment_type and payment_type != "custom":
             cleaned_data["payment_percentage"] = None
 
+        carryforward_type = cleaned_data.get("carryforward_type")
+        if cleaned_data.get("reset") and carryforward_type == "carryforward expire":
+            method = cleaned_data.get("carryforward_expiry_method")
+            if method == "first_expiry_date":
+                if not cleaned_data.get("carryforward_expire_date"):
+                    self.add_error(
+                        "carryforward_expire_date",
+                        _("First expiry date is required for this expiry method."),
+                    )
+                if not cleaned_data.get("carryforward_expire_in"):
+                    self.add_error(
+                        "carryforward_expire_in",
+                        _("Expiry duration is required to schedule the next expiry."),
+                    )
+            elif method == "assignment_date":
+                if not cleaned_data.get("carryforward_expire_in"):
+                    self.add_error(
+                        "carryforward_expire_in",
+                        _("Expiry duration is required for this expiry method."),
+                    )
+            if (
+                cleaned_data.get("carryforward_expire_in") is not None
+                and cleaned_data["carryforward_expire_in"] <= 0
+            ):
+                self.add_error(
+                    "carryforward_expire_in",
+                    _("Expiry duration must be greater than zero."),
+                )
+            if not cleaned_data.get("carryforward_expire_period"):
+                self.add_error(
+                    "carryforward_expire_period",
+                    _("Expiry period is required."),
+                )
+
         return cleaned_data
 
     def save(self, *args, **kwargs):
         return super().save(*args, **kwargs)
+
+
+BALANCE_FIELDS = (
+    "leave_type_id",
+    "start_date",
+    "end_date",
+    "start_date_breakdown",
+    "end_date_breakdown",
+)
+
+
+def send_own_request_with_balance(form):
+    """
+    A form on an existing request tells the balance widget which request it is, so the forecast does not
+    count that request against itself.
+    """
+    if not form.instance.pk:
+        return
+    for name in BALANCE_FIELDS:
+        if name in form.fields:
+            form.fields[name].widget.attrs["hx-vals"] = json.dumps(
+                {"leave_request": form.instance.pk}
+            )
 
 
 class LeaveRequestCreationForm(BaseModelForm):
@@ -343,6 +453,7 @@ class LeaveRequestCreationForm(BaseModelForm):
                     "hx-get": f"/leave/employee-available-leave-count/",
                 }
             )
+        send_own_request_with_balance(self)
 
     def as_p(self, *args, **kwargs):
         """
@@ -428,6 +539,7 @@ class LeaveRequestUpdationForm(BaseModelForm):
                     "hx-get": "/leave/employee-available-leave-count/",
                 }
             )
+        send_own_request_with_balance(self)
 
     def as_p(self, *args, **kwargs):
         """
@@ -548,6 +660,11 @@ class AvailableLeaveUpdateForm(BaseModelForm):
         model = AvailableLeave
         fields = ["available_days", "carryforward_days"]
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not LeaveType.carryforward_in_use():
+            del self.fields["carryforward_days"]
+
 
 class CompanyLeaveForm(BaseModelForm):
     """
@@ -633,6 +750,7 @@ excluded_fields = [
     "approved_carryforward_days",
     "created_at",
     "attachment",
+    "horilla_history",
 ]
 
 
@@ -654,7 +772,7 @@ class AvailableLeaveColumnExportForm(forms.Form):
 
     model_fields = AvailableLeave._meta.get_fields()
     field_choices = [
-        (field.name, field.verbose_name)
+        (field.name, export_field_label(field.verbose_name))
         for field in model_fields
         if hasattr(field, "verbose_name") and field.name not in excluded_fields
     ]
@@ -669,6 +787,14 @@ class AvailableLeaveColumnExportForm(forms.Form):
             "total_leave_days",
         ],
     )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not LeaveType.carryforward_in_use():
+            unused = {"carryforward_days", "total_leave_days"}
+            field = self.fields["selected_fields"]
+            field.choices = [c for c in field.choices if c[0] not in unused]
+            field.initial = [f for f in field.initial if f not in unused]
 
 
 class RejectForm(forms.Form):
@@ -736,6 +862,7 @@ class UserLeaveRequestCreationForm(BaseModelForm):
                     "hx-get": f"/leave/employee-available-leave-count/",
                 }
             )
+        send_own_request_with_balance(self)
         self.fields["employee_id"].initial = employee
 
     class Meta:
@@ -761,6 +888,22 @@ class UserLeaveRequestCreationForm(BaseModelForm):
         }
 
 
+def _exclude_compensatory_leave_types(form):
+    """
+    Compensatory leave types are earned through compensatory leave requests,
+    never allocated by hand, so they are not offered as a leave type. A request
+    already saved with one keeps it, so editing it still shows its type.
+    """
+    field = form.fields.get("leave_type_id")
+    if field is None:
+        return
+    keep = Q(is_compensatory_leave=False)
+    current = getattr(form.instance, "leave_type_id_id", None)
+    if current:
+        keep |= Q(pk=current)
+    field.queryset = field.queryset.filter(keep)
+
+
 class LeaveAllocationRequestForm(BaseModelForm):
     """
     Form for creating a leave allocation request.
@@ -773,6 +916,10 @@ class LeaveAllocationRequestForm(BaseModelForm):
     """
 
     cols = {"description": 12}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _exclude_compensatory_leave_types(self)
 
     def as_p(self, *args, **kwargs):
         """
@@ -818,6 +965,10 @@ class LeaveAllocationBulkForm(BaseModelForm):
     )
     requested_days = forms.FloatField(required=True, label=_("Requested Days"))
     is_approved = forms.BooleanField(required=False, label=_("Approve"))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _exclude_compensatory_leave_types(self)
 
     class Meta:
         """
@@ -956,7 +1107,7 @@ class LeaveRequestExportForm(forms.Form):
 
     model_fields = LeaveRequest._meta.get_fields()
     field_choices = [
-        (field.name, field.verbose_name)
+        (field.name, export_field_label(field.verbose_name))
         for field in model_fields
         if hasattr(field, "verbose_name") and field.name not in excluded_fields
     ]
@@ -1022,6 +1173,9 @@ class AssignLeaveForm(HorillaForm):
             {"required": True, "id": uuid.uuid4()}
         ),
         self.fields["leave_type_id"].label = "Leave Type"
+        self.fields["leave_type_id"].queryset = exclude_disabled_compensatory_leave(
+            self.fields["leave_type_id"].queryset
+        )
 
 
 class LeaverequestcommentForm(BaseModelForm):
@@ -1180,6 +1334,19 @@ class RestrictLeaveForm(BaseModelForm):
         )
         self.fields["end_date"].widget = forms.DateInput(
             attrs={"type": "date", "class": "oh-input w-100"}
+        )
+        # Job positions of the chosen departments are excluded; with no
+        # department chosen, every job position is offered.
+        if self.data:
+            department_ids = [
+                d for d in self.data.getlist(self.add_prefix("department")) if d
+            ]
+        elif self.instance.pk:
+            department_ids = list(self.instance.department.values_list("pk", flat=True))
+        else:
+            department_ids = []
+        self.fields["job_position"].queryset = JobPosition.objects.exclude(
+            department_id__in=department_ids
         )
         self.fields["department"].widget.attrs.update(
             {

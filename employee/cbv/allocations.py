@@ -25,11 +25,14 @@ from base.forms import AddToUserGroupForm, ModelForm, forms
 from base.methods import paginator_qry
 from base.templatetags.horillafilters import app_installed
 from base.views import get_models_in_app
+from employee.cbv.accessibility import allocation_accessibility
 from employee.models import Employee, EmployeeBankDetails, EmployeeWorkInformation
 from employee.models import models as django_models
 from horilla.horilla_middlewares import _thread_locals
 from horilla.http import HorillaRedirect
+from horilla.methods import handle_no_permission
 from horilla_views.cbv_methods import (
+    allocation_manager_can_enter,
     hx_request_required,
     login_required,
     render_template,
@@ -44,14 +47,9 @@ from horilla_views.generic.cbv.views import (
 if app_installed("asset"):
     from asset.cbv.request_and_allocation import Asset
     from asset.filters import AssetFilter
+    from asset.forms import AssetReturnForm
     from asset.models import AssetAssignment, AssetCategory, AssetRequest
     from asset.views import asset_allocate_return
-    from asset.forms import AssetReturnForm
-
-from onboarding.cbv_decorators import (
-    all_manager_can_enter,
-    recruitment_manager_can_enter,
-)
 
 if app_installed("leave"):
     from leave.cbv.leave_types import AvailableLeave, LeaveType, LeaveTypeListView
@@ -63,10 +61,38 @@ if app_installed("payroll"):
 logger = logging.getLogger(__name__)
 
 
+class _KeepInstanceIdMixin:
+    """
+    The allocation lists are always scoped by ``?instance_id=<employee>``, and
+    ``allocation_manager_can_enter`` rejects any request without it. The list
+    template builds its reload/search/pagination URLs from ``saved_filters``,
+    which can come back empty (e.g. when the list has no rows), so a reload
+    after adding something hit the list without ``instance_id`` and failed
+    with "You don't have permission" even for an admin. Keep it in
+    ``saved_filters``.
+    """
+
+    def _grouped(self):
+        """Primary keys of the components aimed at this employee's department, job position or job role."""
+        from payroll.methods.component_engine import group_targeted
+
+        return group_targeted(self.instance, self.model).values_list("pk", flat=True)
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        instance_id = self.request.GET.get("instance_id") or self.request.POST.get(
+            "instance_id"
+        )
+        saved_filters = context.get("saved_filters")
+        if instance_id and saved_filters is not None:
+            if not saved_filters.get("instance_id"):
+                saved_filters = saved_filters.copy()
+                saved_filters["instance_id"] = instance_id
+                context["saved_filters"] = saved_filters
+        return context
+
+
 @method_decorator(login_required, name="dispatch")
-@method_decorator(
-    all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-)
 class AllocationView(HorillaDetailedView):
     """
     AllocationView
@@ -90,6 +116,8 @@ class AllocationView(HorillaDetailedView):
             if not candidate:
                 messages.error(request, _("Record not found."))
                 return HorillaFormView.HttpResponse()
+            if not allocation_accessibility(request, candidate):
+                return handle_no_permission(request)
             # set candidate to request for accessing inside work info signal
             request.employee_candidate = candidate
             instance = candidate.converted_employee_id
@@ -124,6 +152,8 @@ class AllocationView(HorillaDetailedView):
             if not instance:
                 messages.error(request, _("Employee not found."))
                 return HorillaFormView.HttpResponse()
+            if not allocation_accessibility(request, instance):
+                return handle_no_permission(request)
 
         self.instance = instance
 
@@ -171,7 +201,6 @@ class PersonalForm(ModelForm):
         super().__init__(*args, **kwargs)
         self.fields["emergency_contact_name"].label = _("Contact name")
         self.fields["emergency_contact_relation"].label = _("Contact Relation")
-        self.fields["badge_id"].label = "Badge ID"
 
         self.fields["dob"].widget = forms.DateInput(
             attrs={"type": "date", "class": "oh-input w-100"}
@@ -276,9 +305,6 @@ class BankInfo(ModelForm):
 
 
 @method_decorator(login_required, name="dispatch")
-@method_decorator(
-    all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-)
 class PersonalFormView(HorillaFormView):
     """
     PersonalFormView
@@ -304,10 +330,16 @@ class PersonalFormView(HorillaFormView):
 
     def post(self, request, *args, pk=None, **kwargs):
         self.instance = request.POST.get("instance_id")
+        target = Employee.objects.filter(pk=self.instance).first()
+        if not allocation_accessibility(request, target):
+            return handle_no_permission(request)
         return super().post(request, *args, pk=pk, **kwargs)
 
     def get(self, request, *args, pk=None, **kwargs):
         self.instance = request.GET.get("instance_id")
+        target = Employee.objects.filter(pk=self.instance).first()
+        if not allocation_accessibility(request, target):
+            return handle_no_permission(request)
         return super().post(request, *args, pk=pk, **kwargs)
 
     def form_valid(self, form: PersonalForm):
@@ -325,9 +357,7 @@ class PersonalFormView(HorillaFormView):
 
 
 @method_decorator(login_required, name="dispatch")
-@method_decorator(
-    all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-)
+@method_decorator(allocation_manager_can_enter(), name="dispatch")
 class WorkFormView(HorillaFormView):
     """
     WorkFormView
@@ -373,9 +403,7 @@ class WorkFormView(HorillaFormView):
 
 
 @method_decorator(login_required, name="dispatch")
-@method_decorator(
-    all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-)
+@method_decorator(allocation_manager_can_enter(), name="dispatch")
 @receiver(post_save, sender=EmployeeWorkInformation)
 def work_info_post_save(sender, instance, created, **kwargs):
     """
@@ -395,9 +423,7 @@ def work_info_post_save(sender, instance, created, **kwargs):
 
 
 @method_decorator(login_required, name="dispatch")
-@method_decorator(
-    all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-)
+@method_decorator(allocation_manager_can_enter(), name="dispatch")
 class BankFormView(HorillaFormView):
     """
     WorkFormView
@@ -443,9 +469,7 @@ class BankFormView(HorillaFormView):
 
 @method_decorator(login_required, name="dispatch")
 @method_decorator(hx_request_required, name="dispatch")
-@method_decorator(
-    all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-)
+@method_decorator(allocation_manager_can_enter(), name="dispatch")
 class EmployeeForms(TemplateView):
     """
     EmployeeForms
@@ -469,9 +493,7 @@ if app_installed("leave"):
 
     @method_decorator(login_required, name="dispatch")
     @method_decorator(hx_request_required, name="dispatch")
-    @method_decorator(
-        all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-    )
+    @method_decorator(allocation_manager_can_enter(), name="dispatch")
     class LeaveTypeView(TemplateView):
         """
         EmployeeForms
@@ -504,10 +526,8 @@ if app_installed("leave"):
 
     @method_decorator(login_required, name="dispatch")
     @method_decorator(hx_request_required, name="dispatch")
-    @method_decorator(
-        all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-    )
-    class LeaveTypeAllocationList(LeaveTypeListView):
+    @method_decorator(allocation_manager_can_enter(), name="dispatch")
+    class LeaveTypeAllocationList(_KeepInstanceIdMixin, LeaveTypeListView):
         """
         LeaveTypeAllocationList
         """
@@ -622,9 +642,7 @@ if app_installed("asset"):
 
     @method_decorator(login_required, name="dispatch")
     @method_decorator(hx_request_required, name="dispatch")
-    @method_decorator(
-        all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-    )
+    @method_decorator(allocation_manager_can_enter(), name="dispatch")
     class Assets(TemplateView):
         """
         Assets
@@ -658,10 +676,8 @@ if app_installed("asset"):
     Asset.asset_allocation_status = asset_allocation_status
 
     @method_decorator(login_required, name="dispatch")
-    @method_decorator(
-        all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-    )
-    class AssetAllocationList(HorillaListView):
+    @method_decorator(allocation_manager_can_enter(), name="dispatch")
+    class AssetAllocationList(_KeepInstanceIdMixin, HorillaListView):
         """
         AssetAllocationLists
         """
@@ -825,10 +841,8 @@ if app_installed("asset"):
     AssetCategory.category_allocation_metod = category_allocation_metod
 
     @method_decorator(login_required, name="dispatch")
-    @method_decorator(
-        all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-    )
-    class AssetCategoryAllocationList(HorillaListView):
+    @method_decorator(allocation_manager_can_enter(), name="dispatch")
+    class AssetCategoryAllocationList(_KeepInstanceIdMixin, HorillaListView):
         """
         Lists asset categories for the employee and lets managers raise an
         AssetRequest for the selected categories instead of allocating an
@@ -957,9 +971,7 @@ if app_installed("asset"):
 
 @method_decorator(login_required, name="dispatch")
 @method_decorator(hx_request_required, name="dispatch")
-@method_decorator(
-    all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-)
+@method_decorator(allocation_manager_can_enter(), name="dispatch")
 class GroupsView(TemplateView):
     """
     GroupsView
@@ -970,9 +982,7 @@ class GroupsView(TemplateView):
 
 @method_decorator(login_required, name="dispatch")
 @method_decorator(hx_request_required, name="dispatch")
-@method_decorator(
-    all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-)
+@method_decorator(allocation_manager_can_enter(), name="dispatch")
 class Groups(TemplateView):
     """
     Groups
@@ -1014,15 +1024,22 @@ class Groups(TemplateView):
 
 
 @method_decorator(login_required, name="dispatch")
-@method_decorator(
-    recruitment_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-)
+@method_decorator(allocation_manager_can_enter(), name="dispatch")
 class GroupAssignView(TemplateView):
     """
     View to assign multiple groups to a single employee
     """
 
     template_name = "cbv/allocations/auth/group_form.html"
+
+    def dispatch(self, request, *args, **kwargs):
+        # Putting someone in a permission group changes what they can do, so
+        # only a superuser may, as on the employee profile (see
+        # can_edit_employee_permissions). The allocation gate above checks the
+        # employee in ``instance_id``, not the one named in ``employee``.
+        if not request.user.is_superuser:
+            return handle_no_permission(request)
+        return super().dispatch(request, *args, **kwargs)
 
     def get(self, request, *args, **kwargs):
         """
@@ -1106,9 +1123,7 @@ if app_installed("payroll"):
 
     @method_decorator(login_required, name="dispatch")
     @method_decorator(hx_request_required, name="dispatch")
-    @method_decorator(
-        all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-    )
+    @method_decorator(allocation_manager_can_enter(), name="dispatch")
     class AllowanceView(TemplateView):
         """
         AllowanceView
@@ -1117,7 +1132,8 @@ if app_installed("payroll"):
         template_name = "cbv/allocations/payroll/allowance/allowance_view.html"
 
     @method_decorator(login_required, name="dispatch")
-    class AllowanceList(AllowanceListView):
+    @method_decorator(allocation_manager_can_enter(), name="dispatch")
+    class AllowanceList(_KeepInstanceIdMixin, AllowanceListView):
         """
         AllowanceList
         """
@@ -1189,6 +1205,7 @@ if app_installed("payroll"):
                 .filter(
                     Q(include_active_employees=True)
                     | Q(specific_employees=self.instance)
+                    | Q(pk__in=self._grouped())
                 )
                 .filter(title__icontains=self.request.GET.get("search", ""))
                 .distinct()
@@ -1225,9 +1242,7 @@ if app_installed("payroll"):
 
     @method_decorator(login_required, name="dispatch")
     @method_decorator(hx_request_required, name="dispatch")
-    @method_decorator(
-        all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-    )
+    @method_decorator(allocation_manager_can_enter(), name="dispatch")
     class DeductionView(TemplateView):
         """
         AllowanceView
@@ -1236,10 +1251,8 @@ if app_installed("payroll"):
         template_name = "cbv/allocations/payroll/deduction/deduction_view.html"
 
     @method_decorator(login_required, name="dispatch")
-    @method_decorator(
-        all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-    )
-    class DeductionList(DeductionListView):
+    @method_decorator(allocation_manager_can_enter(), name="dispatch")
+    class DeductionList(_KeepInstanceIdMixin, DeductionListView):
         """
         AllowanceList
         """
@@ -1311,6 +1324,7 @@ if app_installed("payroll"):
                 .filter(
                     Q(include_active_employees=True)
                     | Q(specific_employees=self.instance)
+                    | Q(pk__in=self._grouped())
                 )
                 .filter(title__icontains=self.request.GET.get("search", ""))
                 .distinct()
@@ -1347,9 +1361,7 @@ def completion_percentage(self):
 
 
 @method_decorator(login_required, name="dispatch")
-@method_decorator(
-    all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-)
+@method_decorator(allocation_manager_can_enter(), name="dispatch")
 class Summary(TemplateView):
     """
     Summary
@@ -1461,9 +1473,7 @@ class Summary(TemplateView):
 
 
 @method_decorator(login_required, name="dispatch")
-@method_decorator(
-    all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
-)
+@method_decorator(allocation_manager_can_enter(), name="dispatch")
 class ToggleDashboardAccess(View):
     """
     ToggleDashboardAccess
@@ -1473,13 +1483,33 @@ class ToggleDashboardAccess(View):
         """
         post
         """
-        instance = Employee.objects.get(pk=request.GET["instance_id"])
-        instance.employee_user_id.is_active = not instance.employee_user_id.is_active
-        instance.employee_user_id.save()
+        instance = Employee.objects.filter(
+            pk=request.GET.get("instance_id") or request.POST.get("instance_id")
+        ).first()
+        if instance is None:
+            return handle_no_permission(request)
+        account = instance.employee_user_id
+        if account is None:
+            return handle_no_permission(
+                request, message=_("This employee has no login account.")
+            )
+        # Recruitment and onboarding managers, and a reporting manager, keep
+        # this action for ordinary accounts. It never reaches a superuser's
+        # account (unless the caller is one), and nobody switches off their own
+        # sign-in from here.
+        if account == request.user or (
+            account.is_superuser and not request.user.is_superuser
+        ):
+            return handle_no_permission(
+                request,
+                message=_("This account's login access can't be changed from here."),
+            )
+        account.is_active = not account.is_active
+        account.save()
         if instance.employee_user_id.is_active:
-            messages.success(request, _("Dashboard access provided"))
+            messages.success(request, _("Login access provided"))
         else:
-            messages.success(request, _("Dashboard access removed"))
+            messages.success(request, _("Login access removed"))
         return HttpResponse(
             """
         <script>$("#reloadMessagesButton").click();$(".reload-record").click();</script>

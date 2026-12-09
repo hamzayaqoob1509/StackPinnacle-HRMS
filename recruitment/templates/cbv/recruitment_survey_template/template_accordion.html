@@ -1,4 +1,11 @@
 {% load i18n static %}
+<style>
+    #{{ view_id }} .survey-template-head .fixed-table th,
+    #{{ view_id }} .survey-template-head .fixed-table td {
+        border: none;
+        border-radius: 0;
+    }
+</style>
 <div id="{{ view_id }}">
     <button
         class="reload-record"
@@ -75,149 +82,154 @@
                 </div>
             </div>
         {% endif %}
-        <div class="p-2 mt-2 shadow-card bg-white">
+
+
+        <div class="survey-template-head bg-white border border-[#EAE8E3] rounded-lg mb-1.5 overflow-hidden px-2">
+            <table class="fixed-table w-full table-fixed border-separate">
+                <colgroup>
+                    <col>
+                    <col style="width:200px">
+                    {% if perms.recruitment.change_recruitmentsurvey or perms.recruitment.delete_recruitmentsurvey %}<col style="width:120px">{% endif %}
+                </colgroup>
+                <thead>
+                    <tr class="border-b border-[#ececec]">
+                        <th class="text-sm font-medium text-left px-3 py-1.5">{% trans "Question" %}</th>
+                        <th class="text-sm font-medium text-left px-3 py-1.5">{% trans "Type" %}</th>
+                        {% if perms.recruitment.change_recruitmentsurvey or perms.recruitment.delete_recruitmentsurvey %}
+                            <th class="text-sm font-medium text-center px-3 py-1.5">{% trans "Actions" %}</th>
+                        {% endif %}
+                    </tr>
+                </thead>
+            </table>
+        </div>
+
+        <div class="accordion-wrapper space-y-1.5">
             {% for instance in queryset %}
-                <div class="oh-accordion mb-3">
+
+                <div class="oh-accordion bg-white border border-[#EAE8E3] rounded-lg">
                     <div class="oh-accordion-item">
-                        <div class="oh-accordion-header no-after d-flex justify-between align-center">
-                            <span class="oh-accordion-title text-sm d-flex items-center">
-                                {{ instance.title }}
-                                <div class="flex items-center">
-                                    <span
-                                        class="p-1 text-center w-[22px] h-[22px] text-xs flex justify-center items-center rounded-full bg-primary-600 text-primary-50 ms-2 mr-2"
-                                        title="{{ instance.recruitmentsurvey_set.count }} {% trans 'Questions' %}"
-                                        onclick="event.stopPropagation()"
+                        <div class="oh-accordion-header no-after rounded-t-lg w-full flex justify-between items-center px-3.5 py-2 transition-colors">
+                            <div class="flex items-center gap-2.5">
+                                <span
+                                    class="inline-flex items-center justify-center rounded-full font-semibold min-w-[22px] h-[22px] px-1.5 text-[11px] bg-primary-600 text-white"
+                                    title="{{ instance.questions.count }} {% trans 'Questions' %}"
+                                    onclick="event.stopPropagation()"
+                                >
+                                    {{ instance.questions.count }}
+                                </span>
+                                <span class="text-[13.5px] font-semibold text-gray-700">{{ instance.title }}</span>
+                            </div>
+                            <div class="flex items-center gap-3" onclick="event.stopPropagation()">
+                                <div class="relative" x-data="{open: false}" @close-dropdowns.window="open = false">
+                                    <button
+                                        class="oh-btn oh-stop-prop oh-btn--transparent oh-accordion-meta__btn"
+                                        @click="let willOpen = !open; $dispatch('close-dropdowns'); open = willOpen"
+                                        @click.outside="open = false"
+                                        title="{% trans 'Actions' %}"
                                     >
-                                        {{ instance.recruitmentsurvey_set.count }}
-                                    </span>
-                                </div>
-                            </span>
-                            <div class="flex items-center gap-3">
-                                <ion-icon name="chevron-down-outline" class="accordion-chevron text-lg transition-transform duration-300"></ion-icon>
-                                <div class="oh-accordion-meta__actions" onclick="event.stopPropagation()">
-                                    <div class="relative" x-data="{open: false}" @close-dropdowns.window="open = false" >
-                                        <button
-                                            class="oh-btn oh-stop-prop oh-btn--transparent oh-accordion-meta__btn"
-                                            @click="let willOpen = !open; $dispatch('close-dropdowns'); open = willOpen"
-                                            @click.outside="open = false"
-                                            title="{% trans 'Actions' %}"
-                                        >
-                                            <ion-icon
-                                                name="ellipsis-vertical"
-                                                role="img"
-                                                class="md hydrated"
-                                                aria-label="{% trans 'ellipsis vertical' %}"
-                                            ></ion-icon>
-                                        </button>
-                                        <div
-                                            class="absolute right-0 min-w-[150px] bg-white rounded-lg shadow-card py-2 z-50 transition-all duration-200"
-                                            x-show="open"
-                                            style="display: none"
-                                        >
-                                            <ul class="text-xs font-normal">
+                                        <ion-icon
+                                            name="ellipsis-vertical"
+                                            role="img"
+                                            class="md hydrated"
+                                            aria-label="{% trans 'ellipsis vertical' %}"
+                                        ></ion-icon>
+                                    </button>
+                                    <div
+                                        class="absolute right-0 min-w-[150px] bg-white rounded-lg shadow-card py-2 z-50 transition-all duration-200"
+                                        x-show="open"
+                                        style="display: none"
+                                    >
+                                        <ul class="text-xs font-normal">
+                                            <li>
+                                                <a
+                                                    hx-get="{% url 'survey-template-preview' %}?title={{ instance.title }}"
+                                                    hx-target="#survey-templates-container"
+                                                    hx-swap="outerHTML"
+                                                    class="block w-full text-left px-3 py-1 text-[#333] hover:text-primary-600 transition duration-300 cursor-pointer"
+                                                >
+                                                    {% trans "Preview" %}
+                                                </a>
+                                            </li>
+                                            {% if perms.recruitment.change_surveytemplate %}
                                                 <li>
                                                     <a
-                                                        hx-get="{% url 'survey-template-preview' %}?title={{ instance.title }}"
-                                                        hx-target="#survey-templates-container"
-                                                        hx-swap="outerHTML"
+                                                        hx-get="{% url 'survey-template-create' %}?title={{ instance.title }}"
+                                                        hx-target="#genericModalBody"
+                                                        data-toggle="oh-modal-toggle"
+                                                        data-target="#genericModal"
                                                         class="block w-full text-left px-3 py-1 text-[#333] hover:text-primary-600 transition duration-300 cursor-pointer"
                                                     >
-                                                        {% trans "Preview" %}
+                                                        {% trans "Edit" %}
                                                     </a>
                                                 </li>
-                                                {% if perms.recruitment.change_surveytemplate %}
-                                                    <li>
-                                                        <a
-                                                            hx-get="{% url 'survey-template-question-add' %}?title={{ instance.title }}"
-                                                            hx-target="#genericModalBody"
-                                                            data-toggle="oh-modal-toggle"
-                                                            data-target="#genericModal"
-                                                            class="block w-full text-left px-3 py-1 text-[#333] hover:text-primary-600 transition duration-300 cursor-pointer"
-                                                        >
-                                                            {% trans "Add Questions" %}
-                                                        </a>
-                                                    </li>
-                                                {% endif %}
-                                                {% if perms.recruitment.change_surveytemplate %}
-                                                    <li>
-                                                        <a
-                                                            hx-get="{% url 'survey-template-create' %}?title={{ instance.title }}"
-                                                            hx-target="#genericModalBody"
-                                                            data-toggle="oh-modal-toggle"
-                                                            data-target="#genericModal"
-                                                            class="block w-full text-left px-3 py-1 text-[#333] hover:text-primary-600 transition duration-300 cursor-pointer"
-                                                        >
-                                                            {% trans "Edit" %}
-                                                        </a>
-                                                    </li>
-                                                {% endif %}
-                                                {% if perms.recruitment.delete_surveytemplate %}
-                                                    <li>
-                                                        <a
-                                                            href="{% url 'survey-template-delete' instance.pk %}"
-                                                            onclick="return confirm('{% trans "Do you want to delete this template"|escapejs %}')"
-                                                            class="block w-full text-left px-3 py-2 text-danger cursor-pointer"
-                                                        >
-                                                            {% trans "Delete" %}
-                                                        </a>
-                                                    </li>
-                                                {% endif %}
-                                            </ul>
-                                        </div>
+                                            {% endif %}
+                                            {% if perms.recruitment.add_surveytemplate %}
+                                                <li>
+                                                    <a
+                                                        hx-get="{% url 'survey-template-duplicate' instance.pk %}"
+                                                        hx-target="#genericModalBody"
+                                                        data-toggle="oh-modal-toggle"
+                                                        data-target="#genericModal"
+                                                        class="block w-full text-left px-3 py-1 text-[#333] hover:text-primary-600 transition duration-300 cursor-pointer"
+                                                    >
+                                                        {% trans "Duplicate" %}
+                                                    </a>
+                                                </li>
+                                            {% endif %}
+                                            {% if perms.recruitment.delete_surveytemplate %}
+                                                <li>
+                                                    <a
+                                                        href="{% url 'survey-template-delete' instance.pk %}"
+                                                        onclick="return confirm('{% trans "Do you want to delete this template"|escapejs %}')"
+                                                        class="block w-full text-left px-3 py-2 text-danger cursor-pointer"
+                                                    >
+                                                        {% trans "Delete" %}
+                                                    </a>
+                                                </li>
+                                            {% endif %}
+                                        </ul>
                                     </div>
                                 </div>
+                                <span class="w-6 h-6 flex items-center justify-center rounded-full hover:bg-[#F3F2EE] transition-colors shrink-0">
+                                    <ion-icon name="chevron-down-outline" class="accordion-chevron text-sm text-gray-600 transition-transform duration-300"></ion-icon>
+                                </span>
                             </div>
                         </div>
                         <div class="oh-accordion-body d-none">
-                            {% with questions=instance.recruitmentsurvey_set.all %}
+                            {% with questions=instance.questions.all %}
                                 {% if questions %}
-                                    <table class="w-full border border-[#ececec]">
-                                        <thead class="sticky top-0 bg-[white] z-[1]">
-                                            <tr class="border-b border-[#ececec]">
-                                                <th class="stickyleft size-1/2 text-sm font-medium text-left p-3">
-                                                    <div class="flex gap-3">
-                                                        <span>{% trans "Question" %}</span>
-                                                    </div>
-                                                </th>
-                                                <th class="text-sm font-medium text-left p-3 size-1/3">
-                                                    <div class="flex gap-3">
-                                                        <span>{% trans "Type" %}</span>
-                                                    </div>
-                                                </th>
-                                                {% if perms.recruitment.change_recruitmentsurvey or perms.recruitment.delete_recruitmentsurvey %}
-                                                    <th class="text-sm font-medium text-left p-3">
-                                                        <div class="flex gap-3 justify-center">
-                                                            <span>{% trans "Actions" %}</span>
-                                                        </div>
-                                                    </th>
-                                                {% endif %}
-                                            </tr>
-                                        </thead>
+                                    <div class="px-2 rounded-b-lg overflow-hidden">
+                                    <table class="fixed-table w-full table-fixed border-separate">
+                                        <colgroup>
+                                            <col>
+                                            <col style="width:200px">
+                                            {% if perms.recruitment.change_recruitmentsurvey or perms.recruitment.delete_recruitmentsurvey %}<col style="width:120px">{% endif %}
+                                        </colgroup>
                                         <tbody>
                                             {% for question in questions %}
                                                 <tr class="border-b border-[#ebebeb]">
                                                     <td
-                                                        class="stickyleft text-sm text-left p-3 text-[#666]"
+                                                        class="text-sm text-left px-3 py-1.5 text-[#666]"
                                                         data-target="#genericModal"
                                                         data-toggle="oh-modal-toggle"
                                                         hx-get="{% url 'single-survey-view' question.id %}"
                                                         hx-target="#genericModalBody"
                                                     >
-                                                        <div class="flex gap-3 items-center">
+                                                        <div class="flex gap-2 items-center">
                                                             <img
                                                                 src="https://ui-avatars.com/api/?name={{ question.question }}&background=random"
                                                                 class="rounded-full"
                                                                 alt=""
-                                                                width="30"
+                                                                width="24"
                                                             >
-                                                            <span>{{ question.question }}</span>
+                                                            <span class="truncate">{{ question.question }}</span>
                                                         </div>
                                                     </td>
-                                                    <td class="text-sm text-left p-3 text-[#666]">
+                                                    <td class="text-sm text-left px-3 py-1.5 text-[#666]">
                                                         {{ question.get_type_display }}
                                                     </td>
                                                     {% if perms.recruitment.change_recruitmentsurvey or perms.recruitment.delete_recruitmentsurvey %}
-                                                        <td class="text-sm text-left p-3 text-[#666]">
+                                                        <td class="text-sm text-left px-3 py-1.5 text-[#666]">
                                                             <div class="flex items-center justify-center gap-1" onclick="event.stopPropagation()">
                                                                 {% if perms.recruitment.change_recruitmentsurvey %}
                                                                     <button
@@ -255,19 +267,16 @@
                                             {% endfor %}
                                         </tbody>
                                     </table>
+                                    </div>
                                 {% else %}
-                                    <div class="oh-wrapper h-full" align="center">
-                                        <div class="xl:col-span-4 md:col-span-6 col-span-12 bg-white p-6 rounded-md shadow-card h-[70%]">
-                                            <div class="flex flex-col items-center justify-center h-full">
-                                                <img
-                                                    src="/static/horilla_theme/assets/img/no-records.svg"
-                                                    alt=""
-                                                    width="200"
-                                                    class="mb-4"
-                                                >
-                                                <p class="text-[#666] mb-5">{% trans "No records available at the moment" %}</p>
-                                            </div>
-                                        </div>
+                                    <div class="flex flex-col items-center justify-center py-4">
+                                        <img
+                                            src="/static/horilla_theme/assets/img/no-records.svg"
+                                            alt=""
+                                            width="120"
+                                            class="mb-2 opacity-80"
+                                        >
+                                        <p class="text-[#666] text-sm">{% trans "No records available at the moment" %}</p>
                                     </div>
                                 {% endif %}
                             {% endwith %}

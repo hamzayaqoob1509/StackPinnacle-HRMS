@@ -37,7 +37,7 @@
         <div class="flex items-center justify-between flex-wrap gap-3">
             <!-- Left: Back + Title -->
             <div class="flex items-center gap-4">
-                <a href="{% url 'employee-view' %}?view=list"
+                <a href="{{ back_url|default:'/employee/employee-view/?view=list' }}"
                    class="w-10 h-10 rounded-full border border-secondary-200 flex items-center justify-center text-color-600 no-underline hover:bg-secondary-50">
                     <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M10.5 19.5L3 12m0 0l7.5-7.5M3 12h18"/>
@@ -53,23 +53,31 @@
 
             <!-- Right: Step Tabs -->
             <div class="flex items-center gap-2 flex-wrap">
-                <a href="#" class="emp-step-btn flex items-center gap-2 px-4 py-1.5 rounded-full text-xs font-medium whitespace-nowrap no-underline emp-step-btn--active"
+                <a href="#" class="emp-step-btn flex items-center gap-2 px-4 py-1.5 rounded-full text-xs font-medium whitespace-nowrap no-underline{% if not active_tab or active_tab == 'personal' %} emp-step-btn--active{% else %} emp-step-btn--done{% endif %}"
                    data-action="general-tab" data-target="#personal" id="step-personal">
-                    <div class="w-5 h-5 rounded-full border-2 border-secondary-200 bg-white/20 flex items-center justify-center text-xxs font-semibold">1</div>
+                    <div class="w-5 h-5 rounded-full border-2 border-secondary-200{% if not active_tab or active_tab == 'personal' %} bg-white/20{% endif %} flex items-center justify-center text-xxs font-semibold">1</div>
                     {% trans "Personal Information" %}
                 </a>
 
-                <a href="#" class="emp-step-btn flex items-center gap-2 text-dark-200 px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap no-underline"
+                <a href="#" class="emp-step-btn flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap no-underline{% if active_tab == 'work' %} emp-step-btn--active{% elif active_tab == 'bank' %} emp-step-btn--done{% else %} text-dark-200{% endif %}"
                    data-action="general-tab" data-target="#work" id="step-work">
-                    <div class="w-5 h-5 rounded-full border-2 border-secondary-200 flex items-center justify-center text-xxs font-semibold">2</div>
+                    <div class="w-5 h-5 rounded-full border-2 border-secondary-200{% if active_tab == 'work' %} bg-white/20{% endif %} flex items-center justify-center text-xxs font-semibold">2</div>
                     {% trans "Work Information" %}
                 </a>
 
-                <a href="#" class="emp-step-btn flex items-center gap-2 text-dark-200 px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap no-underline"
+                <a href="#" class="emp-step-btn flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap no-underline{% if active_tab == 'bank' %} emp-step-btn--active{% else %} text-dark-200{% endif %}"
                    data-action="general-tab" data-target="#bank" id="step-bank">
-                    <div class="w-5 h-5 rounded-full border-2 border-secondary-200 flex items-center justify-center text-xxs font-semibold">3</div>
+                    <div class="w-5 h-5 rounded-full border-2 border-secondary-200{% if active_tab == 'bank' %} bg-white/20{% endif %} flex items-center justify-center text-xxs font-semibold">3</div>
                     {% trans "Bank Information" %}
                 </a>
+
+                {% if additional_form %}
+                <a href="#" class="emp-step-btn flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap no-underline{% if active_tab == 'additional' %} emp-step-btn--active{% else %} text-dark-200{% endif %}"
+                   data-action="general-tab" data-target="#additional" id="step-additional">
+                    <div class="w-5 h-5 rounded-full border-2 border-secondary-200{% if active_tab == 'additional' %} bg-white/20{% endif %} flex items-center justify-center text-xxs font-semibold">4</div>
+                    {% trans "Additional Information" %}
+                </a>
+                {% endif %}
             </div>
         </div>
     </div>
@@ -78,19 +86,35 @@
     {% include 'employee/update_form/personal_info.html' with active_tab=active_tab %}
     {% include 'employee/update_form/work_details.html' with active_tab=active_tab %}
     {% include 'employee/update_form/bank_details.html' with active_tab=active_tab %}
+    {% if additional_form %}
+        {% include 'additional_info/employee_form_step.html' with active_tab=active_tab %}
+    {% endif %}
+
+</div>
+
+{% if messages %}
+<div id="reloadMessages" hx-swap-oob="innerHTML">
+    <div class="oh-alert-container">
+        {% for message in messages %}
+            <div class="oh-alert oh-alert--animated {{ message.tags }}">{{ message }}</div>
+        {% endfor %}
+    </div>
+</div>
+{% endif %}
+
 
     <script>
         (function () {
             function applyEmployeeEditTab(targetId) {
-                if (!["#personal", "#work", "#bank"].includes(targetId)) {
+                if (!["#personal", "#work", "#bank", "#additional"].includes(targetId) || !$(targetId).length) {
                     targetId = "#personal";
                 }
 
                 $(".oh-general__tab-target").addClass("d-none");
                 $(targetId).removeClass("d-none");
 
-                var stepMap = { "#personal": "step-personal", "#work": "step-work", "#bank": "step-bank" };
-                var steps = ["#personal", "#work", "#bank"];
+                var stepMap = { "#personal": "step-personal", "#work": "step-work", "#bank": "step-bank", "#additional": "step-additional" };
+                var steps = ["#personal", "#work", "#bank", "#additional"];
                 var activeIdx = steps.indexOf(targetId);
 
                 $(".emp-step-btn").each(function () {
@@ -110,17 +134,39 @@
                 });
             }
 
-            var root = document.getElementById("employee-update-form-root");
-            var serverTab = root && root.getAttribute("data-active-tab");
-            if (serverTab) {
-                localStorage.setItem("activeEmpTab", "#" + serverTab);
-                applyEmployeeEditTab("#" + serverTab);
-            } else {
-                var stored = localStorage.getItem("activeEmpTab");
-                if (["#personal", "#work", "#bank"].includes(stored)) {
-                    applyEmployeeEditTab(stored);
+            function restoreEmployeeEditTab() {
+                var root = document.getElementById("employee-update-form-root");
+                var serverTab = root && root.getAttribute("data-active-tab");
+                if (serverTab) {
+                    localStorage.setItem("activeEmpTab", "#" + serverTab);
+                    applyEmployeeEditTab("#" + serverTab);
+                } else {
+                    var stored = localStorage.getItem("activeEmpTab");
+                    if (["#personal", "#work", "#bank", "#additional"].includes(stored)) {
+                        applyEmployeeEditTab(stored);
+                    }
                 }
             }
+
+            restoreEmployeeEditTab();
+
+            $(document).off("htmx:beforeSwap.empEditTab").on("htmx:beforeSwap.empEditTab", function (e) {
+                if (e.target.id === "employee-update-form-root") {
+                    $("#historyModal").removeClass("oh-modal--show");
+                }
+            });
+
+            $(document).off("htmx:afterSettle.empEditTab").on("htmx:afterSettle.empEditTab", function (e) {
+                if (e.target.id !== "employee-update-form-root") {
+                    return;
+                }
+                restoreEmployeeEditTab();
+                $(e.target).find("select").each(function () {
+                    if ($(this).data("select2")) {
+                        $(this).addClass("select2-hidden-accessible").attr({ tabindex: "-1", "aria-hidden": "true" });
+                    }
+                });
+            });
 
             $("[data-action=general-tab]").off("click.empEditTab").on("click.empEditTab", function (e) {
                 e.preventDefault();
@@ -139,14 +185,3 @@
             });
         })();
     </script>
-</div>
-
-{% if messages %}
-<div id="reloadMessages" hx-swap-oob="innerHTML">
-    <div class="oh-alert-container">
-        {% for message in messages %}
-            <div class="oh-alert oh-alert--animated {{ message.tags }}">{{ message }}</div>
-        {% endfor %}
-    </div>
-</div>
-{% endif %}

@@ -2,7 +2,6 @@
 This page handles the cbv methods for federal tax
 """
 
-import math
 from typing import Any
 
 from django import forms
@@ -140,7 +139,7 @@ class TaxBracketCreateForm(HorillaFormView):
             max_income = self.form.cleaned_data.get("max_income")
             if not max_income:
                 messages.info(self.request, _("The maximum income will be infinite"))
-                self.form.instance.max_income = math.inf
+                self.form.instance.max_income = None
             if form.instance.pk:
                 messages.success(
                     self.request, _("The tax bracket has been updated successfully.")
@@ -180,6 +179,23 @@ class TaxBracketNavView(HorillaNavView):
             hx-get="{reverse_lazy('create-filing-status')}"
             hx-target="#objectCreateModalTarget"
         """
+        # Starting from a correct slab table beats starting from an empty one:
+        # the ready-made configurations are the answer to "what should these
+        # numbers be?", which is the question an empty tax screen leaves you
+        # with.
+        self.actions = [
+            {
+                "action": _("Load a country's tax rules"),
+                "attrs": f"""
+                    class="oh-dropdown__link"
+                    data-toggle="oh-modal-toggle"
+                    data-target="#objectCreateModal"
+                    hx-get="{reverse_lazy('tax-pack-picker')}"
+                    hx-target="#objectCreateModalTarget"
+                    style="cursor: pointer;"
+                """,
+            },
+        ]
 
 
 @method_decorator(login_required, name="dispatch")

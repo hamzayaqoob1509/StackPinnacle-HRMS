@@ -74,6 +74,8 @@ class PayslipView(APIView):
         if field_name:
             url = request.build_absolute_uri()
             return groupby_queryset(request, url, field_name, payslip_filter_queryset)
+        # Newest period first, then id, so a client paging through gets every row once and in a stable order.
+        payslip_filter_queryset = payslip_filter_queryset.order_by("-end_date", "-id")
         pagination = HorillaPageNumberPagination()
         page = pagination.paginate_queryset(payslip_filter_queryset, request)
         serializer = PayslipSerializer(page, many=True)
@@ -581,11 +583,7 @@ class PayslipPDFAPIView(APIView):
         data["json_data"]["employee"] = payslip.employee_id.id
         data["json_data"]["payslip"] = payslip.id
         data["instance"] = payslip
-        data["currency"] = (
-            PayrollSettings.objects.first().currency_symbol
-            if PayrollSettings.objects.exists()
-            else "₹"
-        )
+        data["currency"] = PayrollSettings.currency_for_selected_company()
         data["all_deductions"] = []
         for deduction_list in [
             data.get("basic_pay_deductions", []),

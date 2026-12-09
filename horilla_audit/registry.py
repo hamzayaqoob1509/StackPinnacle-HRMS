@@ -41,6 +41,7 @@ DEFAULT_TRACKED_MODELS = [
     ("employee", "Employee"),
     ("employee", "EmployeeWorkInformation"),
     ("employee", "EmployeeBankDetails"),
+    ("additional_info", "AdditionalInfoValue"),
     # Money. A payslip or contract edit is the highest-consequence change in
     # the product, and salary structure drives every future payslip.
     ("payroll", "Contract"),
@@ -59,6 +60,9 @@ DEFAULT_TRACKED_MODELS = [
     ("attendance", "Attendance"),
     ("attendance", "AttendanceOverTime"),
     ("attendance", "AttendanceActivity"),
+    # The day popover's history: every status set or cleared and every hours edit.
+    ("attendance", "AttendanceConflictResolution"),
+    ("attendance", "AttendanceDailyHours"),
 ]
 
 # Models registered by this module so we can safely unregister them later

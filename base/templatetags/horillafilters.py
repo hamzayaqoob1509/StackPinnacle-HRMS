@@ -316,15 +316,24 @@ def on_off(value):
 
 @register.filter(name="currency_symbol_position")
 def currency_symbol_position(amount):
-    symbol = None
-    if apps.is_installed("payroll"):
-        from payroll.context_processors import get_payroll_settings
+    if not apps.is_installed("payroll"):
+        return f"$ {amount}"
 
-        symbol = get_payroll_settings()
+    PayrollSettings = get_horilla_model_class(
+        app_label="payroll", model="payrollsettings"
+    )
+    # Falls back to the unscoped table for users whose company scope matches
+    # no row; a template filter must not create one.
+    symbol = (
+        PayrollSettings.for_selected_company()
+        or PayrollSettings.objects.entire().order_by("pk").first()
+    )
 
-    currency = symbol.currency_symbol if symbol else "$"
+    currency = (symbol.currency_symbol if symbol else None) or "$"
 
-    if not symbol or symbol.position == "postfix":
+    position = symbol.position if symbol else "prefix"
+
+    if position == "postfix":
         currency_symbol = f"{amount} {currency}"
     else:
         currency_symbol = f"{currency} {amount}"
@@ -363,20 +372,30 @@ def is_check_in_enabled(request):
 @register.filter(name="is_geofencing_enabled")
 def is_geofencing_enabled(request):
     """
-    Whether the selected company has an active geo-fence -- the web
-    check-in/out buttons only need to capture the browser's location (and
-    the backend only needs to enforce it) when this is true.
+    Whether the selected company has an active geo-fence, or the employee falls under one of the company's
+    locations -- the web check-in/out buttons only need to capture the browser's location (and the backend
+    only needs to enforce it) when this is true.
     """
+    from attendance.methods.punch_restrictions import location_sites
     from geofencing.models import GeoFencing
 
     selected_company = request.session.get("selected_company")
-    if not selected_company or selected_company == "all":
-        return False
-    company = Company.objects.filter(id=selected_company).first()
+    if selected_company and selected_company != "all":
+        company = Company.objects.filter(id=selected_company).first()
+    else:
+        # "All companies" is selected: the punch is still checked against the employee's own
+        # company (see geofence_denial_web), so the button has to send the location for it.
+        employee = getattr(request.user, "employee_get", None)
+        company = employee.get_company() if employee else None
     if not company:
         return False
-    fence = GeoFencing.objects.filter(company_id=company).first()
-    return bool(fence and fence.start)
+    fence = GeoFencing.for_company(company)
+    if fence and fence.start:
+        return True
+    # a location of the company (not the default fence) can restrict this employee too: without this the
+    # buttons sent no position and every such punch was refused as "could not verify your location"
+    employee = getattr(request.user, "employee_get", None)
+    return bool(employee is not None and location_sites(employee, company))
 
 
 @register.filter(name="is_asset_fine_enabled")
