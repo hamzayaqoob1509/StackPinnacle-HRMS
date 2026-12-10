@@ -3,7 +3,7 @@
 from datetime import date, datetime, time
 
 from django.db import connection
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 
 from base.methods import resolve_days
@@ -78,6 +78,8 @@ class ResolverFixture(TestCase):
         CompanyLeaves.objects.create(based_on_week=None, based_on_week_day="5")
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class DefaultShiftTests(ResolverFixture):
     def test_scheduled_weekday_is_working_from_the_schedule(self):
         resolved = self.resolve(MON)
@@ -99,6 +101,34 @@ class DefaultShiftTests(ResolverFixture):
         self.assertIsNone(resolved.shift)
         self.assertIsNone(resolved.start)
         self.assertEqual(resolved.min_hours, "00:00")
+
+
+class StackPinnacleWeekOffDefaultTests(ResolverFixture):
+    """
+    With HORILLA_SHIFT_SCHEDULE_WEEK_OFFS off (the default), the default shift
+    makes no week-offs: they come from company leave, holidays and roster rows.
+    """
+
+    def test_a_weekday_the_shift_has_no_schedule_for_is_working(self):
+        resolved = self.resolve(SUN)
+        self.assertEqual(resolved.kind, "working")
+        self.assertIsNone(resolved.start)
+        _holidays, week_offs = resolve_days([self.employee], MON, SUN).off_sets(
+            self.employee
+        )
+        self.assertEqual(week_offs, set())
+
+    def test_company_leave_gives_the_week_off(self):
+        self.make_saturday_off()
+        self.assertEqual(self.resolve(SAT).kind, "company_leave")
+        _holidays, week_offs = resolve_days([self.employee], MON, SUN).off_sets(
+            self.employee
+        )
+        self.assertEqual(week_offs, {SAT})
+
+    def test_scheduled_days_keep_their_times(self):
+        resolved = self.resolve(MON)
+        self.assertEqual((resolved.start, resolved.end), (time(9, 0), time(18, 0)))
 
 
 class ShiftWithoutAnyScheduleTests(ResolverFixture):
@@ -244,6 +274,8 @@ class RosterRowTests(ResolverFixture):
         self.assertTrue(resolved.is_night)
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class RangeMethodTests(ResolverFixture):
     def test_off_dates_lists_each_kind(self):
         self.make_saturday_off()

@@ -7,7 +7,7 @@ Employees without a shift never pull the rate down.
 from datetime import date, time, timedelta
 from unittest.mock import patch
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from attendance.models import Attendance
@@ -38,11 +38,15 @@ def clock_in(employee, day):
     )
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class TestDailyAttendanceRate(TestCase):
     @classmethod
     def setUpTestData(cls):
         company = make_company("Daily Rate Ltd")
-        shift = make_shift("Day", days=("monday", "tuesday", "wednesday", "thursday", "friday"))
+        shift = make_shift(
+            "Day", days=("monday", "tuesday", "wednesday", "thursday", "friday")
+        )
         shift.company_id.add(company)
         cls.first = make_employee(
             company=company, email="first@rate.test", first_name="First", shift=shift

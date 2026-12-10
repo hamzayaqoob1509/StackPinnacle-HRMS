@@ -380,6 +380,13 @@ TIME_ZONE = env("TIME_ZONE", default="Asia/Kolkata")
 # Monday matches the attendance dashboard and the other week filters.
 # Read as text: an empty or invalid value falls back to Monday (see week_start).
 HORILLA_FIRST_DAY_OF_WEEK = env("HORILLA_FIRST_DAY_OF_WEEK", default="1")
+
+# Stack Pinnacle: week-offs come from roster rows, holidays and company leave, as
+# before 2.5.0. Set True to also make every weekday an employee's default shift has
+# no schedule for a week-off (Horilla 2.5.0's rule).
+HORILLA_SHIFT_SCHEDULE_WEEK_OFFS = env.bool(
+    "HORILLA_SHIFT_SCHEDULE_WEEK_OFFS", default=False
+)
 USE_I18N = True
 USE_TZ = True
 

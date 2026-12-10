@@ -2,7 +2,7 @@
 
 from datetime import date, time
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from attendance.models import Attendance
 from base.models import Holidays
@@ -15,6 +15,8 @@ MON, TUE, WED, THU, FRI, SAT = (date(2026, 11, d) for d in (2, 3, 4, 5, 6, 7))
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday")
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class CompensatoryEligibilityTests(TestCase):
     @classmethod
     def setUpTestData(cls):

@@ -1,3 +1,5 @@
+from django.test import override_settings
+
 """off_sets must give the same dates as resolving every day."""
 
 import random
@@ -25,6 +27,8 @@ def per_day_sets(resolved, employee, start, end):
     )
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class OffSetsTests(ResolverFixture):
     def check(self, employees, start, end, include_drafts=False):
         resolved = resolve_days(employees, start, end, include_drafts)

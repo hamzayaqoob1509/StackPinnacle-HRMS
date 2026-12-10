@@ -4,7 +4,7 @@ Payslips worked out from the roster, with attendance, leave and the summary unpa
 
 from datetime import date, timedelta
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from attendance.methods.utils import get_employee_attendance_summary
 from base.models import Roster
@@ -113,6 +113,8 @@ class Fixture(TestCase):
         )
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class SummaryRowTests(Fixture):
     def test_an_employee_with_no_roster_rows_works_the_weekdays(self):
         row = self.summary()[self.plain.pk]
@@ -137,6 +139,8 @@ class SummaryRowTests(Fixture):
         self.assertEqual(row["absent"], 0)
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class PayslipTests(Fixture):
     def test_a_full_attender_is_paid_the_whole_wage(self):
         slip = self.payslip(self.plain)

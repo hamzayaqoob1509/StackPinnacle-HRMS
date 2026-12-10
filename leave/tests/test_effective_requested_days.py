@@ -3,7 +3,7 @@
 from datetime import date, time
 from unittest.mock import patch
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from attendance.methods.utils import monthly_leave_days
 from base.methods import get_company_leave_dates
@@ -22,6 +22,8 @@ def company_weekend():
     return patch("base.methods.get_company_leave_dates", return_value=WEEKEND)
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class EffectiveRequestedDaysTests(TestCase):
     @classmethod
     def setUpTestData(cls):

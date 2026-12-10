@@ -734,7 +734,7 @@ def sortby(request, queryset, key):
                     queryset = queryset.annotate(lower_title=Lower(sortby))
                     queryset = queryset.order_by(f"{ordering['ordering']}lower_title")
                 else:
-                    queryset = queryset.order_by(f'{ordering["ordering"]}{sortby}')
+                    queryset = queryset.order_by(f"{ordering['ordering']}{sortby}")
 
         orderingList = [item for item in orderingList if item["id"] != id]
         orderingList.append(ordering)
@@ -2235,6 +2235,9 @@ class ResolvedRoster:
         self._employee_ids = set(employee_ids)
         self._cache = {}
         self._default_off_cache = {}
+        self._schedule_week_offs = getattr(
+            settings, "HORILLA_SHIFT_SCHEDULE_WEEK_OFFS", False
+        )
         self._load_rows(include_drafts)
         self._load_default_shifts()
         self._load_schedules()
@@ -2372,11 +2375,18 @@ class ResolvedRoster:
         if not shift_id:
             return ResolvedDay(day=day, kind="working", source="default")
         shift = self._shifts.get(shift_id)
-        if not self._shift_has_schedule(shift_id):
-            return ResolvedDay(day=day, kind="working", source="default", shift=shift)
         schedule = self._schedules.get((shift_id, day.weekday()))
         if schedule is None:
-            return ResolvedDay(day=day, kind="week_off", source="default", shift=shift)
+            # A weekday the default shift has no schedule for is a week-off only when
+            # HORILLA_SHIFT_SCHEDULE_WEEK_OFFS is on; otherwise it is a working day
+            # without set times and week-offs come from roster rows, holidays and
+            # company leave, as before 2.5.0.
+            kind = (
+                "week_off"
+                if self._schedule_week_offs and self._shift_has_schedule(shift_id)
+                else "working"
+            )
+            return ResolvedDay(day=day, kind=kind, source="default", shift=shift)
         return ResolvedDay(
             day=day,
             kind="working",
@@ -2483,7 +2493,11 @@ class ResolvedRoster:
         Returns:
             frozenset of dates; empty when there is no default shift.
         """
-        if not shift_id or not self._shift_has_schedule(shift_id):
+        if (
+            not self._schedule_week_offs
+            or not shift_id
+            or not self._shift_has_schedule(shift_id)
+        ):
             return frozenset()
         if shift_id not in self._default_off_cache:
             scheduled = {

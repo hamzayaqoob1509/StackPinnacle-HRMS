@@ -28,9 +28,19 @@ Things that are easy to get wrong:
   default is used instead. With `DEBUG=False`, Horilla refuses to start on a
   placeholder `SECRET_KEY`, an empty or `*` `ALLOWED_HOSTS`, or the default
   `DB_INIT_PASSWORD`.
-- **`AXES_PROXY_COUNT=1`** tells Horilla that Cloudflare is the one proxy in
-  front of nginx, so it sees each visitor's real address for login lockouts
-  and attendance IP rules. Change it if Cloudflare is removed.
+- **`HORILLA_TRUSTED_PROXIES`** lists nginx (`127.0.0.1,::1`) and Cloudflare's
+  published ranges (https://www.cloudflare.com/ips/), so Horilla sees each
+  visitor's real address for login lockouts and attendance IP rules. Without it
+  every visitor appears as `127.0.0.1` and one person's failed logins lock
+  everyone out. It replaced `AXES_PROXY_COUNT` in Horilla 2.3.0, which is no
+  longer read. Update it if Cloudflare changes its ranges or is removed.
+- **Usage statistics and version checks are off** in this fork's code. Keep
+  `HORILLA_TELEMETRY=0` and `HORILLA_VERSION_CHECK=0` in the settings file anyway,
+  so nothing is ever sent to telemetry.horilla.com.
+- **Week-offs come from roster rows, holidays and company leave**, as before
+  2.5.0. Leave `HORILLA_SHIFT_SCHEDULE_WEEK_OFFS` unset (or `0`). Setting it to
+  `1` turns on Horilla 2.5.0's rule that every weekday missing from an
+  employee's shift schedule is a week-off, which changes absent days and pay.
 - **Exactly one scheduler may run.** Its jobs (payslips, reminders) are not
   safe to run twice.
 - **Never print `/etc/horilla.env`.** The commands below load it without

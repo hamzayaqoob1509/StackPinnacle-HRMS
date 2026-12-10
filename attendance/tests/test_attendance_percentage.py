@@ -5,7 +5,7 @@ expected day: a Saturday worked doesn't make up for a weekday missed.
 
 from datetime import date, time, timedelta
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from attendance.models import Attendance
@@ -35,11 +35,15 @@ def clock_in(employee, day):
     )
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class TestAttendancePercentage(TestCase):
     @classmethod
     def setUpTestData(cls):
         company = make_company("Percentage Ltd")
-        shift = make_shift("Day", days=("monday", "tuesday", "wednesday", "thursday", "friday"))
+        shift = make_shift(
+            "Day", days=("monday", "tuesday", "wednesday", "thursday", "friday")
+        )
         shift.company_id.add(company)
         workshop = Department.objects.create(department="Workshop")
         workshop.company_id.add(company)

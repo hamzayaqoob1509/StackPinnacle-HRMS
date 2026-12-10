@@ -2,7 +2,7 @@
 
 from datetime import date, time
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from attendance.methods.utils import attendance_day_checking
 from attendance.models import Attendance
@@ -16,6 +16,8 @@ SAT = date(2026, 11, 7)
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday")
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class RosterDayCheckTests(TestCase):
     @classmethod
     def setUpTestData(cls):

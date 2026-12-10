@@ -2,7 +2,7 @@
 
 from datetime import date, time, timedelta
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from attendance.models import Attendance, AttendanceActivity
@@ -28,6 +28,8 @@ def resolve(employee, day, include_drafts=False):
     return resolve_days([employee], day, day, include_drafts).day(employee, day)
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class RosterScenarioTests(TestCase):
     @classmethod
     def setUpTestData(cls):

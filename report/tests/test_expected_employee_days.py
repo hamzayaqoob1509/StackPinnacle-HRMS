@@ -1,11 +1,15 @@
 """Tests for count_expected_employee_days: the roster for employees with a shift."""
 
+from django.test import override_settings
+
 from base.models import Holidays
 from base.tests.test_shift_resolver import MON, SUN, TUE, WED, ResolverFixture, make_row
 from employee.models import Employee
 from report.metrics._calendar import count_expected_employee_days
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class ExpectedEmployeeDaysTests(ResolverFixture):
     def expected(self, *employees, start=MON, end=SUN):
         queryset = Employee.objects.filter(pk__in=[e.pk for e in employees])

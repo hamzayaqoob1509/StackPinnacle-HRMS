@@ -1,3 +1,5 @@
+from django.test import override_settings
+
 """Tests for get_working_days: roster-based for an employee, company-wide without one."""
 
 from datetime import date
@@ -17,6 +19,8 @@ from base.tests.test_shift_resolver import (
 WEEKDAYS_OF_THE_WEEK = [date(2026, 11, day) for day in range(2, 7)]
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class EmployeeWorkingDaysTests(ResolverFixture):
     def days(self, employee=None, start=MON, end=SUN):
         return get_working_days(start, end, employee or self.employee)

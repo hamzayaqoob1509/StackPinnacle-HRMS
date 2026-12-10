@@ -88,6 +88,8 @@ class RosterViewFixture(TestCase):
         return self.client.post(reverse("roster-cell-update"), payload, **HX)
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class GridTests(RosterViewFixture):
     def test_lists_employees_with_no_roster_rows(self):
         response = self.grid()

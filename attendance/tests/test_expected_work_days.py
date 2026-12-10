@@ -1,3 +1,5 @@
+from django.test import override_settings
+
 """Tests for the attendance dashboard's expected work days."""
 
 from datetime import date
@@ -13,6 +15,8 @@ FRI = date(2026, 11, 6)
 WORKING_WEEK = [MON, TUE, WED, THU, FRI]
 
 
+# These tests cover Horilla 2.5.0's rule, which Stack Pinnacle keeps off by default.
+@override_settings(HORILLA_SHIFT_SCHEDULE_WEEK_OFFS=True)
 class ExpectedWorkDaysTests(ResolverFixture):
     def expected(self, employee, start=MON, end=SUN):
         employees = Employee.objects.filter(pk__in=[employee.pk])
