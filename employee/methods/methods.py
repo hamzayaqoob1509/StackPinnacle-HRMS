@@ -10,10 +10,13 @@ from itertools import chain, groupby
 
 import pandas as pd
 from django.apps import apps
+from django.contrib.auth.hashers import make_password
 from django.db import connection, models, transaction
 from django.utils.translation import gettext as _
 
+from base.backends import ConfiguredEmailBackend
 from base.context_processors import get_initial_prefix
+from base.forms import PassWordResetForm
 from base.models import (
     Company,
     Department,
@@ -24,6 +27,7 @@ from base.models import (
     WorkType,
 )
 from employee.models import Employee, EmployeeWorkInformation
+from horilla_auth.methods import generate_random_password
 from horilla_auth.models import HorillaUser
 
 logger = logging.getLogger(__name__)
@@ -52,6 +56,7 @@ error_data_template = {
         "Contract End Date",
         "Basic Salary",
         "Salary Hour",
+        "CTC",
         "Email Error",
         "First Name Error",
         "Name and Email Error",
@@ -62,6 +67,7 @@ error_data_template = {
         "Badge ID Error",
         "Basic Salary Error",
         "Salary Hour Error",
+        "CTC Error",
         "User ID Error",
         "Company Error",
     ]
@@ -255,7 +261,20 @@ def valid_import_file_headers(data_frame):
     return True, ""
 
 
-def process_employee_records(data_frame):
+def process_employee_records(
+    data_frame, selected_company=None, auto_create_companies=False, progress=None
+):
+    """
+    Validate import rows.
+
+    - `selected_company` (a Company instance): only rows for that company are
+      accepted; a blank Company is rejected with a Company Error.
+    - None ("All Company"/no selection): rows may name any existing company,
+      or leave it blank (company_id=None).
+    - `auto_create_companies`: a company that does not exist yet is not an
+      error; the caller creates it.
+    - `progress(done, total)`: called every few rows, for a progress bar.
+    """
 
     email_regex = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
     phone_regex = re.compile(r"^\+?\d{10,15}$")
@@ -284,12 +303,15 @@ def process_employee_records(data_frame):
 
     today = date.today()
 
-    for emp in employee_dicts:
+    for position, emp in enumerate(employee_dicts, start=1):
+        if progress and (position % 10 == 0 or position == len(employee_dicts)):
+            progress(position, len(employee_dicts))
         errors = {}
         save = True
         gender = emp.get("Gender")
 
-        email = str(emp.get("Email", "")).strip().lower()
+        raw_email = emp.get("Email")
+        email = "" if pd.isnull(raw_email) else str(raw_email).strip().lower()
         raw_phone = emp.get("Phone", "")
         phone = normalize_phone(raw_phone)
         badge_id = clean_badge_id(emp.get("Badge ID"))
@@ -298,8 +320,11 @@ def process_employee_records(data_frame):
         address = emp.get("Address")
         gender = str(gender).strip().lower() if gender else None
         company = emp.get("Company")
+        if isinstance(company, str):
+            company = company.strip() or None
         basic_salary = emp.get("Basic Salary")
         salary_hour = emp.get("Salary Hour")
+        monthly_ctc = emp.get("CTC")
 
         # Date validation
         joining_date = import_valid_date(
@@ -322,8 +347,8 @@ def process_employee_records(data_frame):
             )
             save = False
 
-        # Email validation
-        if not email or not email_regex.match(email):
+        # Email validation (optional; checked only when given)
+        if email and not email_regex.match(email):
             errors["Email Error"] = "Invalid email address."
             save = False
 
@@ -332,8 +357,8 @@ def process_employee_records(data_frame):
             errors["First Name Error"] = "First name cannot be empty."
             save = False
 
-        # Phone validation
-        if not phone_regex.match(phone):
+        # Phone validation (optional; checked only when given)
+        if phone and not phone_regex.match(phone):
             errors["Phone Error"] = "Invalid phone number format."
             save = False
 
@@ -343,7 +368,7 @@ def process_employee_records(data_frame):
             save = False
 
         elif badge_id in seen_badge_ids:
-            errors["Badge ID Error"] = "An employee with this badge ID already exists."
+            errors["Badge ID Error"] = "An employee with this Badge ID already exists."
             save = False
 
         else:
@@ -352,16 +377,22 @@ def process_employee_records(data_frame):
             emp["Badge ID"] = badge_id
             seen_badge_ids.add(badge_id)
 
-        # Username/email uniqueness
-        if email in seen_usernames:
-            errors["User ID Error"] = "User with this email already exists."
+        # Username/email uniqueness; without an email the given username, else
+        # the badge ID, signs in
+        username = email or emp.get("Username") or badge_id
+        if username in seen_usernames:
+            errors["User ID Error"] = (
+                "User with this email already exists."
+                if email
+                else "User with this username already exists."
+            )
             save = False
         else:
-            seen_usernames.add(email)
+            seen_usernames.add(username)
 
         # Name+email uniqueness
         name_email_tuple = (first_name, last_name, email)
-        if name_email_tuple in seen_name_emails:
+        if email and name_email_tuple in seen_name_emails:
             errors["Name and Email Error"] = (
                 "This employee already exists in the system."
             )
@@ -377,7 +408,18 @@ def process_employee_records(data_frame):
             save = False
 
         # Company validation
-        if company and company not in existing_companies:
+        if selected_company and not company:
+            errors["Company Error"] = (
+                f"Company is required and must match the selected company "
+                f"'{selected_company.company}'."
+            )
+            save = False
+        elif selected_company and company != selected_company.company:
+            errors["Company Error"] = (
+                f"Company '{company}' does not match the selected company."
+            )
+            save = False
+        if company and company not in existing_companies and not auto_create_companies:
             errors["Company Error"] = f"Company '{company}' does not exist."
             save = False
 
@@ -402,8 +444,19 @@ def process_employee_records(data_frame):
                 )
                 save = False
 
+        if monthly_ctc not in [None, ""] and not pd.isnull(monthly_ctc):
+            try:
+                if float(monthly_ctc) <= 0:
+                    raise ValueError
+            except (ValueError, TypeError):
+                errors["CTC Error"] = "CTC must be a positive number."
+                save = False
+
         # Final processing
         if save:
+            if not email:
+                emp["Email"] = None
+                emp["Username"] = username
             emp["Phone"] = phone
             emp["Date Joining"] = joining_date
             emp["Contract End Date"] = contract_end_date
@@ -423,7 +476,9 @@ def bulk_create_user_import(success_lists):
     Returns:
         list: A list of created HorillaUser instances. If no new users are created, returns an empty list.
     """
-    emails = [row["Email"] for row in success_lists]
+    # A row may carry its own "Username" and "Password"; without them the email
+    # is the username and the password is set afterwards.
+    emails = [row.get("Username") or row["Email"] for row in success_lists]
     existing_usernames = (
         set(
             HorillaUser.objects.filter(username__in=emails).values_list(
@@ -443,13 +498,18 @@ def bulk_create_user_import(success_lists):
 
     users_to_create = [
         HorillaUser(
-            username=row["Email"],
-            email=row["Email"],
-            password=str(row["Phone"]).strip(),
+            username=row.get("Username") or row["Email"],
+            email=row.get("Email") or "",
+            password=(
+                (row.get("__hash") or make_password(row["Password"]))
+                if row.get("Password")
+                else str(row["Phone"]).strip()
+            ),
             is_superuser=False,
+            is_new_employee=True,
         )
         for row in success_lists
-        if row["Email"] not in existing_usernames
+        if (row.get("Username") or row["Email"]) not in existing_usernames
     ]
 
     created_users = []
@@ -466,7 +526,7 @@ def bulk_create_employee_import(success_lists):
     Creates Employee instances in bulk based on imported data.
     Uses adaptive chunking for compatibility with SQLite, avoids chunking in PostgreSQL.
     """
-    emails = [row["Email"] for row in success_lists]
+    emails = [row.get("Username") or row["Email"] for row in success_lists]
     is_postgres = connection.vendor == "postgresql"
 
     existing_users = {
@@ -483,7 +543,7 @@ def bulk_create_employee_import(success_lists):
 
     employees_to_create = [
         Employee(
-            employee_user_id=existing_users[row.get("Email")],
+            employee_user_id=existing_users[row.get("Username") or row["Email"]],
             badge_id=row.get("Badge ID"),
             employee_first_name=row.get("First Name"),
             employee_last_name=row.get("Last Name"),
@@ -493,7 +553,7 @@ def bulk_create_employee_import(success_lists):
             gender=row.get("Gender").lower() if row.get("Gender") else None,
         )
         for row in success_lists
-        if row["Email"] in existing_users
+        if (row.get("Username") or row["Email"]) in existing_users
     ]
 
     created_employees = []
@@ -514,11 +574,50 @@ def set_initial_password(employees):
     logger.info("started to set initial password")
     for employee in employees:
         try:
-            employee.employee_user_id.set_password(str(employee.phone))
+            employee.employee_user_id.set_password(generate_random_password())
             employee.employee_user_id.save()
         except Exception as e:
             logger.error(f"falied to set initial password for {employee}")
     logger.info("initial password configured")
+
+
+def send_employee_invitation(employee, host, is_secure):
+    """
+    Sends one employee a "set your password" invitation email (the same
+    token/reset-confirm flow used by "forgot password", with invitation-
+    framed copy). Shared by the individual/bulk "Send Invitation" actions
+    and by the auto-invite-on-create hooks in views.py.
+
+    Returns True if the email was sent, False if it was skipped (no linked
+    account, no email address, invalid form data, or no mail server
+    configured) -- never
+    raises, so a failed/skipped invitation never breaks the caller's own
+    success path (e.g. employee creation).
+    """
+    user = employee.employee_user_id
+    if not user or not employee.get_mail():
+        return False
+    email_backend = ConfiguredEmailBackend()
+    if not email_backend.configuration:
+        return False
+    form = PassWordResetForm(data={"email": user.username})
+    if not form.is_valid():
+        return False
+    try:
+        user.is_new_employee = True
+        user.save(update_fields=["is_new_employee"])
+        form.save(
+            domain_override=host,
+            use_https=is_secure,
+            from_email=email_backend.dynamic_from_email_with_display_name,
+            email_template_name="employee/mail_templates/invitation_email.txt",
+            subject_template_name="employee/mail_templates/invitation_subject.txt",
+            html_email_template_name="employee/mail_templates/invitation_email.html",
+        )
+        return bool(form.sent_to_email)
+    except Exception:
+        logger.error("Failed to send invitation email to %s", employee, exc_info=True)
+        return False
 
 
 def optimize_reporting_manager_lookup():
@@ -727,31 +826,92 @@ def bulk_create_employee_types(success_lists):
             )
 
 
-def create_contracts_in_thread(new_work_info_list, update_work_info_list):
+def _import_number(value):
+    """A pay figure from the sheet, or None when the cell is empty."""
+    if value in (None, "") or pd.isnull(value):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def import_contract_salaries(success_lists, employees_by_badge, work_infos):
     """
-    Creates employee contracts in bulk based on provided work information.
+    Put the imported pay on each employee's contract.
+
+    Pay lives on the contract, not on the employee: the sheet's CTC, Basic
+    Salary and Salary Hour columns go to the employee's active contract, or the
+    latest one when none is active, and only the cells that were filled in are
+    written, so an empty cell never wipes a figure already there. An employee
+    with no contract at all gets one, so there is somewhere to keep the pay.
     """
     from payroll.models.models import Contract
 
-    contracts_list = [
-        Contract(
-            contract_name=f"{work_info.employee_id}'s Contract",
-            employee_id=work_info.employee_id,
-            contract_start_date=(
-                work_info.date_joining if work_info.date_joining else datetime.today()
-            ),
-            department=work_info.department_id,
-            job_position=work_info.job_position_id,
-            job_role=work_info.job_role_id,
-            shift=work_info.shift_id,
-            work_type=work_info.work_type_id,
-            wage=work_info.basic_salary or 0,
-        )
-        for work_info in new_work_info_list + update_work_info_list
-        if work_info.employee_id
-    ]
+    work_info_by_employee = {
+        w.employee_id_id: w for w in work_infos if w.employee_id_id
+    }
+    to_update, to_create = [], []
 
-    Contract.objects.bulk_create(contracts_list)
+    for row in success_lists:
+        employee = employees_by_badge.get(row.get("Badge ID"))
+        if employee is None:
+            continue
+        basic = _import_number(row.get("Basic Salary"))
+        hourly = _import_number(row.get("Salary Hour"))
+        ctc = _import_number(row.get("CTC"))
+
+        contracts = Contract.objects.entire().filter(employee_id=employee)
+        contract = (
+            contracts.filter(contract_status="active")
+            .order_by("-contract_start_date", "-id")
+            .first()
+            or contracts.order_by("-contract_start_date", "-id").first()
+        )
+        if contract is not None:
+            changed = False
+            if basic:
+                contract.wage, changed = basic, True
+            if hourly:
+                contract.hourly_wage, changed = hourly, True
+            if ctc:
+                contract.monthly_ctc, changed = ctc, True
+            if changed:
+                to_update.append(contract)
+            continue
+
+        work_info = work_info_by_employee.get(employee.pk)
+        if work_info is None:
+            continue
+        to_create.append(
+            Contract(
+                contract_name=f"{employee}'s Contract",
+                employee_id=employee,
+                contract_start_date=(
+                    work_info.date_joining
+                    if work_info.date_joining
+                    else datetime.today()
+                ),
+                department=work_info.department_id,
+                job_position=work_info.job_position_id,
+                job_role=work_info.job_role_id,
+                shift=work_info.shift_id,
+                work_type=work_info.work_type_id,
+                wage_type="hourly" if hourly and not basic else "monthly",
+                wage=basic or 0,
+                hourly_wage=hourly,
+                monthly_ctc=ctc,
+            )
+        )
+
+    if to_update:
+        Contract.objects.bulk_update(
+            to_update,
+            ["wage", "hourly_wage", "monthly_ctc"],
+            batch_size=None if is_postgres else 999,
+        )
+    if to_create:
+        Contract.objects.bulk_create(to_create, batch_size=None if is_postgres else 999)
 
 
 def bulk_create_work_info_import(success_lists):
@@ -844,7 +1004,7 @@ def bulk_create_work_info_import(success_lists):
         if not employee_obj:
             continue
 
-        email = work_info["Email"]
+        email = work_info.get("Email")
         employee_work_info = existing_employee_work_infos.get(employee_obj)
         department_obj = existing_departments.get(work_info.get("Department"))
 
@@ -884,13 +1044,6 @@ def bulk_create_work_info_import(success_lists):
             if not pd.isnull(work_info["Contract End Date"])
             else None
         )
-        basic_salary = (
-            work_info.get("Basic Salary") if work_info.get("Basic Salary") else 0
-        )
-        salary_hour = (
-            work_info.get("Salary Hour") if work_info.get("Salary Hour") else 0
-        )
-
         if employee_work_info is None:
             # Create a new instance
             employee_work_info = EmployeeWorkInformation(
@@ -911,8 +1064,6 @@ def bulk_create_work_info_import(success_lists):
                 contract_end_date=(
                     contract_end_date if not pd.isnull(contract_end_date) else None
                 ),
-                basic_salary=basic_salary,
-                salary_hour=salary_hour,
             )
             new_work_info_list.append(employee_work_info)
         else:
@@ -933,8 +1084,6 @@ def bulk_create_work_info_import(success_lists):
             employee_work_info.contract_end_date = (
                 contract_end_date if not pd.isnull(contract_end_date) else None
             )
-            employee_work_info.basic_salary = basic_salary
-            employee_work_info.salary_hour = salary_hour
             update_work_info_list.append(employee_work_info)
     if new_work_info_list:
         EmployeeWorkInformation.objects.bulk_create(
@@ -956,15 +1105,12 @@ def bulk_create_work_info_import(success_lists):
                 "location",
                 "date_joining",
                 "contract_end_date",
-                "basic_salary",
-                "salary_hour",
             ],
             batch_size=None if is_postgres else 999,
         )
     if apps.is_installed("payroll"):
-
-        contract_creation_thread = threading.Thread(
-            target=create_contracts_in_thread,
-            args=(new_work_info_list, update_work_info_list),
+        import_contract_salaries(
+            success_lists,
+            existing_employees,
+            new_work_info_list + update_work_info_list,
         )
-        contract_creation_thread.start()

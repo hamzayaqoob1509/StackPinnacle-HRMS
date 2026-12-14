@@ -9,7 +9,7 @@ from typing import Any
 from django.contrib import messages
 from django.core.exceptions import ObjectDoesNotExist
 from django.db.models import Count, Q
-from django.http import HttpResponse, JsonResponse
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.urls import reverse, reverse_lazy
 from django.utils.decorators import method_decorator
@@ -18,7 +18,6 @@ from django.views import View
 from django.views.generic import TemplateView
 
 from base.methods import eval_validate
-from horilla.horilla_middlewares import _thread_locals
 from horilla.http.response import HorillaRedirect
 from horilla_views.cbv_methods import (
     hx_request_required,
@@ -28,6 +27,7 @@ from horilla_views.cbv_methods import (
 from horilla_views.generic.cbv.kanban import HorillaKanbanView
 from horilla_views.generic.cbv.pipeline import Pipeline
 from horilla_views.generic.cbv.views import (
+    HorillaDetailedView,
     HorillaFormView,
     HorillaListView,
     HorillaNavView,
@@ -40,8 +40,35 @@ from onboarding import models as onboarding_models
 from onboarding.cbv_decorators import all_manager_can_enter, stage_manager_can_enter
 from onboarding.templatetags.onboardingfilters import stage_manages
 from recruitment import models as recruitment_models
-from recruitment.cbv.candidates import CandidateDetail
 from recruitment.methods import recruitment_manages
+
+
+def onboarding_view_type(request):
+    """
+    Return the requested list/card view type, else the saved one, else "list".
+    """
+    view_type = request.GET.get("view")
+    if not view_type and request.user.is_authenticated:
+        active_view = ActiveView.objects.filter(
+            created_by=request.user, path=reverse("cbv-pipeline-nav-onboarding")
+        ).first()
+        view_type = active_view.type if active_view else None
+    return view_type or "list"
+
+
+def onboarding_content_url(rec_id, view_type, params):
+    """
+    Return the URL of a recruitment's onboarding board (stage lists or
+    kanban) carrying the filter query from params.
+    """
+    query = params.copy()
+    for key in ("referrer", "open_tab", "view"):
+        query.pop(key, None)
+    if view_type == "card":
+        path = reverse("candidate-card-cbv-onboarding", kwargs={"pk": rec_id})
+    else:
+        path = reverse("get-stages-onboarding", kwargs={"recruitment_id": rec_id})
+    return f"{path}?{query.urlencode()}"
 
 
 @method_decorator(login_required, name="dispatch")
@@ -62,24 +89,15 @@ class PipelineView(TemplateView):
 )
 class PipelineNav(HorillaNavView):
     """
-    HorillaNavView
+    Search, view type and filter for the onboarding pipeline page.
     """
 
     search_url = reverse_lazy("cbv-pipeline-tab-onboarding")
     nav_title = _("Onboarding Tasks")
-    search_swap_target = "#pipelineContainer"
-    apply_first_filter = False
+    search_swap_target = "#pipelineTabStrip"
     filter_body_template = "cbv/pipeline/onboarding/filters.html"
     filter_instance = onboarding_filters.RecruitmentFilter()
-    # filter_instance_context_name = "filter"
     filter_form_context_name = "form"
-    # Modern slide-over filter panel (generic/horilla_nav.html's own
-    # {% if modern_filter %} branch) -- same treatment as every other
-    # panel this session. onboarding_filters.RecruitmentFilter inherits
-    # recruitment.filters.RecruitmentFilter.ajax_fields (Managers,
-    # Company); OnboardingStageFilter/OnboardingCandidateFilter each
-    # carry their own ajax_fields for the Stage Manager/Tasks pickers
-    # this combined panel renders.
     modern_filter = True
 
     def __init__(self, **kwargs) -> None:
@@ -89,8 +107,8 @@ class PipelineNav(HorillaNavView):
             {
                 "type": "list",
                 "icon": "list-outline",
-                "url": f'{reverse_lazy("cbv-pipeline-tab-onboarding")}',
-                "attrs": f"""
+                "url": f'{reverse_lazy("cbv-pipeline-tab-onboarding")}?view=list',
+                "attrs": """
                     title ='List'
                 """,
             },
@@ -98,7 +116,7 @@ class PipelineNav(HorillaNavView):
                 "type": "card",
                 "icon": "grid-outline",
                 "url": f'{reverse_lazy("cbv-pipeline-tab-onboarding")}?view=card',
-                "attrs": f"""
+                "attrs": """
                     title ='Card'
                 """,
             },
@@ -109,16 +127,25 @@ class PipelineNav(HorillaNavView):
         context data
         """
         context = super().get_context_data(**kwargs)
-        stage_filter_obj = onboarding_filters.OnboardingStageFilter()
-        candidate_filter_obj = onboarding_filters.OnboardingCandidateFilter()
-        context["stage_filter_obj"] = stage_filter_obj
-        context["candidate_filter_obj"] = candidate_filter_obj
+        params = self._effective_get_params()
+        pipeline_candidate_filter = onboarding_filters.PipelineCandidateFilter(params)
+        context["stage_filter_obj"] = onboarding_filters.OnboardingStageFilter(params)
+        context["candidate_filter_obj"] = onboarding_filters.OnboardingCandidateFilter(
+            params
+        )
+        context["pipeline_candidate_filter"] = pipeline_candidate_filter
+        context["candidate_custom_filter_fields"] = getattr(
+            pipeline_candidate_filter, "custom_filter_fields", []
+        )
+        context["candidate_custom_filter_rows"] = getattr(
+            pipeline_candidate_filter, "custom_filter_rows", []
+        )
         return context
 
 
 def recruitment_pipeline_actions_onboarding(request, rec):
     """
-    Recruitment-level actions (Add Stage/Manage Stage Order/Edit/Delete)
+    Recruitment-level actions (Add Stage/Manage Stage Order)
     for the given recruitment's onboarding pipeline - shared between
     RecruitmentTabView (which used to put these in the tab bar's kebab)
     and RecruitmentPipelineContentShell (which renders them inline in the
@@ -152,32 +179,6 @@ def recruitment_pipeline_actions_onboarding(request, rec):
                 """,
             }
         )
-    if request.user.has_perm("recruitment.change_recruitment"):
-        actions.append(
-            {
-                "action": _("Edit"),
-                "attrs": f"""
-                    data-toggle="oh-modal-toggle"
-                    data-target="#genericModal"
-                    hx-get="{reverse("recruitment-update-pipeline", kwargs={"pk": rec.pk})}"
-                    hx-target="#genericModalBody"
-                    style="cursor: pointer;"
-                """,
-            }
-        )
-    if request.user.has_perm("recruitment.delete_recruitment"):
-        actions.append(
-            {
-                "action": _("Delete"),
-                "attrs": f"""
-                    data-toggle="oh-modal-toggle"
-                    data-target="#deleteConfirmation"
-                    hx-get="{reverse('generic-delete')}?model=recruitment.Recruitment&pk={rec.pk}&reload_target=%23applyFilter"
-                    hx-target="#deleteConfirmationBody"
-                    style="cursor: pointer;"
-                """,
-            }
-        )
     return actions
 
 
@@ -190,23 +191,42 @@ class RecruitmentTabView(HorillaTabView):
     RecruitmentTabView
     """
 
+    template_name = "cbv/pipeline/onboarding/recruitment_tabs.html"
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         recruitments = onboarding_filters.RecruitmentFilter(self.request.GET).qs.filter(
             is_active=True
         )
-        view_type = self.request.GET.get("view", "list")
+        view_type = onboarding_view_type(self.request)
         self.tabs = []
+        candidate_stage_qs = onboarding_filters.PipelineCandidateFilter(
+            self.request.GET,
+            queryset=onboarding_models.CandidateStage.objects.filter(
+                onboarding_stage_id__recruitment_id__in=recruitments.values_list(
+                    "pk", flat=True
+                ),
+                onboarding_stage_id__is_active=True,
+            ),
+        ).qs
+        candidate_counts = dict(
+            candidate_stage_qs.order_by()
+            .values("onboarding_stage_id__recruitment_id")
+            .annotate(total=Count("candidate_id", distinct=True))
+            .values_list("onboarding_stage_id__recruitment_id", "total")
+        )
         for rec in recruitments:
             tab = {}
             tab["title"] = rec
             url = reverse("onboarding-pipeline-shell", kwargs={"rec_id": rec.pk})
-            if view_type != "list":
-                url += f"?view={view_type}"
-            tab["url"] = url
+            tab["url"] = f"{url}?view={view_type}"
+            tab["rec_id"] = rec.pk
+            tab["content_url"] = onboarding_content_url(
+                rec.pk, view_type, self.request.GET
+            )
 
-            tab["badge_label"] = _("Stages")
-            tab["badge"] = rec.onboarding_stage.filter(is_active=True).count()
+            tab["badge_label"] = _("Candidates")
+            tab["badge"] = candidate_counts.get(rec.pk, 0)
             self.tabs.append(tab)
 
 
@@ -216,64 +236,19 @@ class RecruitmentTabView(HorillaTabView):
 )
 class RecruitmentCandidateNav(HorillaNavView):
     """
-    Per-job-tab Search+Filter for the Onboarding pipeline page, mirroring
-    recruitment.cbv.pipeline.RecruitmentCandidateNav: one instance per job
-    tab, searching/filtering that job's own onboarding candidates
-    (PipelineCandidateFilter) rather than the page-level RecruitmentFilter
-    (which decides which RECRUITMENTS show up as tabs at all).
+    Bar of a recruitment's onboarding tab with the recruitment actions.
     """
 
-    filter_form_context_name = "form"
-    filter_body_template = "cbv/pipeline/onboarding/candidate_filter.html"
-    apply_first_filter = True
     template_name = "generic/inline_nav.html"
-    nav_title = _("Pipeline")
-    # Modern slide-over filter panel (generic/inline_nav.html's own
-    # {% if modern_filter %} branch) -- same treatment as the page-level
-    # PipelineNav/filters.html and the sibling recruitment/offboarding
-    # per-tab panels. PipelineCandidateFilter is now a HorillaFilterSet
-    # subclass so it gets the Advanced "+ Add filter" builder too.
-    modern_filter = True
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         rec_id = self.request.resolver_match.kwargs.get("rec_id")
-        view_type = self.request.GET.get("view")
-        if view_type == "card":
-            self.search_url = reverse(
-                "candidate-card-cbv-onboarding", kwargs={"pk": rec_id}
-            )
-        else:
-            self.search_url = reverse(
-                "get-stages-onboarding", kwargs={"recruitment_id": rec_id}
-            )
         self.search_swap_target = f"#pipelineTabContent{rec_id}"
-        self.filter_instance = onboarding_filters.PipelineCandidateFilter()
-
-        self.view_types = [
-            {
-                "type": "list",
-                "icon": "list-outline",
-                "url": reverse(
-                    "get-stages-onboarding", kwargs={"recruitment_id": rec_id}
-                ),
-                "attrs": """
-                    title ='List'
-                """,
-            },
-            {
-                "type": "card",
-                "icon": "grid-outline",
-                "url": reverse("candidate-card-cbv-onboarding", kwargs={"pk": rec_id})
-                + "?view=card",
-                "attrs": """
-                    title ='Card'
-                """,
-            },
-        ]
 
         rec = recruitment_models.Recruitment.objects.filter(pk=rec_id).first()
         if rec:
+            self.nav_title = str(rec)
             self.actions = recruitment_pipeline_actions_onboarding(self.request, rec)
 
 
@@ -283,104 +258,34 @@ class RecruitmentCandidateNav(HorillaNavView):
 )
 class RecruitmentPipelineContentShell(TemplateView):
     """
-    Shell rendered for a single recruitment's onboarding pipeline tab -
-    wraps this tab's own Nav (RecruitmentCandidateNav, which carries the
-    Search+Filter and job-level Actions) and an htmx-loaded embed of the
-    existing list/kanban content.
+    Shell rendered for a single recruitment's onboarding pipeline tab: its
+    own bar (RecruitmentCandidateNav) and an htmx-loaded list/kanban board.
     """
 
     template_name = "cbv/pipeline/onboarding/recruitment_pipeline_shell.html"
 
-    def saved_view_type(self, rec_id):
-        """
-        The list/card choice this user last made, for this job's tab.
-        """
-        user = self.request.user
-        if not (user and user.is_authenticated):
-            return None
-        active_view = (
-            ActiveView.objects.filter(created_by=user)
-            .filter(
-                Q(
-                    path=reverse(
-                        "onboarding-pipeline-tab-nav", kwargs={"rec_id": rec_id}
-                    )
-                )
+    def dispatch(self, request, *args, **kwargs):
+        try:
+            return super().dispatch(request, *args, **kwargs)
+        except Http404:
+            return HorillaRedirect(
+                request, message=_("Requested object does not exist")
             )
-            .order_by("-path")
-            .first()
-        )
-        return active_view.type if active_view else None
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         rec = get_object_or_404(
             recruitment_models.Recruitment, pk=self.kwargs.get("rec_id")
         )
-        # Falls back to "list" (not just None) when neither this request nor
-        # a saved ActiveView row picked a view - content_url below already
-        # defaults to the list endpoint in that case, so the Nav's view-type
-        # toggle must resolve to the same "list" here too. Passing a falsy
-        # view_type through left nav_url without a `?view=`, so on a user's
-        # very first visit (no saved choice yet) HorillaNavView never marked
-        # either toggle button active even though list content was already
-        # on screen - and inline_nav.html's onload script then read "no
-        # button active" as "no filter has run yet" and fired an extra,
-        # redundant full-board resubmit right behind the first load.
-        view_type = (
-            self.request.GET.get("view") or self.saved_view_type(rec.pk) or "list"
+        view_type = onboarding_view_type(self.request)
+        context["content_url"] = onboarding_content_url(
+            rec.pk, view_type, self.request.GET
         )
-        content_url = reverse(
-            "get-stages-onboarding", kwargs={"recruitment_id": rec.pk}
-        )
-        if view_type == "card":
-            content_url = reverse(
-                "candidate-card-cbv-onboarding", kwargs={"pk": rec.pk}
-            )
-        context["content_url"] = content_url
         context["rec_id"] = rec.pk
-        context["nav_url"] = (
-            reverse("onboarding-pipeline-tab-nav", kwargs={"rec_id": rec.pk})
-            + f"?view={view_type}"
+        context["nav_url"] = reverse(
+            "onboarding-pipeline-tab-nav", kwargs={"rec_id": rec.pk}
         )
         return context
-
-
-def edit_stage_path(self):
-    """
-    Edit stage path
-    """
-    return reverse(
-        "stage-update", kwargs={"pk": self.pk, "obj_id": self.recruitment_id.pk}
-    )
-
-
-def generic_delete_path(self):
-    """
-    Generic delete
-    """
-    return f"{reverse('generic-delete')}?model=onboarding.OnboardingStage&pk={self.pk}"
-
-
-def bulk_send_mail_path(self):
-    """
-    bulk_send_mail
-    """
-    return f"{reverse_lazy('send-mail')}?onboarding_stage_id={self.pk}"
-
-
-def allocation_path(self):
-    """
-    allocate path
-    """
-    return f'{reverse("allocation-view",kwargs={"pk":self.candidate_id.pk})}?model=recruitment.models.Candidate'
-
-
-onboarding_models.CandidateStage.allocation_path = allocation_path
-
-onboarding_models.OnboardingStage.edit_stage_path = edit_stage_path
-onboarding_models.OnboardingStage.generic_delete_path = generic_delete_path
-onboarding_models.OnboardingStage.bulk_send_mail_path = bulk_send_mail_path
 
 
 @method_decorator(login_required, name="dispatch")
@@ -444,67 +349,40 @@ class CandidatePipeline(Pipeline):
 
     def get_queryset(self):
         queryset = super().get_queryset()
-        queryset = queryset.annotate(candidate_count=Count("candidate", distinct=True))
+        # OnboardingStageFilter (this grouper's own field_filter_class) has no
+        # task_status field, so a deep link like the dashboard's Stuck Tasks
+        # tile (?task_status=stuck) never touched this count: every stage kept
+        # showing its total candidate count regardless, and a stage with zero
+        # *matching* candidates stayed expanded instead of auto-collapsing,
+        # since that decision reads this same number. The nested candidate
+        # list a few lines of HTML down does filter correctly (via
+        # PipelineCandidateFilter), so the badge looked wrong only until its
+        # own JS later patched it from that list's real count.
+        task_status = self.request.GET.get("task_status")
+        count_filter = (
+            Q(candidate__candidate_id__candidate_task__status=task_status)
+            if task_status
+            else Q()
+        )
+        queryset = queryset.annotate(
+            candidate_count=Count("candidate", filter=count_filter, distinct=True)
+        )
         self.queryset = queryset.order_by("sequence")
         return self.queryset
 
 
-def stage_drop_down(self):
+@method_decorator(login_required, name="dispatch")
+@method_decorator(
+    all_manager_can_enter(perm="recruitment.view_recruitment"), name="dispatch"
+)
+class CandidateOnboardingDetail(HorillaDetailedView):
     """
-    Stage drop down
-    """
-    request = getattr(_thread_locals, "request", None)
-    all_onboarding_stages = getattr(request, "all_onboarding_stages", {})
-    if all_onboarding_stages.get(self.onboarding_stage_id.recruitment_id.pk) is None:
-        stages = onboarding_models.OnboardingStage.objects.filter(
-            recruitment_id=self.onboarding_stage_id.recruitment_id
-        )
-        all_onboarding_stages[self.onboarding_stage_id.recruitment_id.pk] = stages
-        request.all_onboarding_stages = all_onboarding_stages
-    return render_template(
-        path="cbv/pipeline/onboarding/stage_drop_down.html",
-        context={
-            "instance": self,
-            "stages": request.all_onboarding_stages[
-                self.onboarding_stage_id.recruitment_id.pk
-            ],
-        },
-    )
-
-
-onboarding_models.CandidateStage.stage_drop_down = stage_drop_down
-
-
-def get_detail_url_pipeline(self):
-    """
-    Get detail url pipeline
-    """
-    return reverse("onboarding-cand-detail-view", kwargs={"pk": self.candidate_id.pk})
-
-
-onboarding_models.CandidateStage.get_detail_url_pipeline = get_detail_url_pipeline
-
-
-def task_fetch(self):
-    """
-    task fetch
-    """
-    return f"""
-        <div id="selectedInstanceIds" data-ids="[]"></div>
-        <div
-            hx-get="{reverse('get-cand-task',kwargs={"pk":self.pk})}?field=stage_id"
-            hx-trigger="load"
-        ></div>
+    Candidate detail view of the onboarding pipeline
     """
 
-
-recruitment_models.Candidate.task_fetch = task_fetch
-
-
-class CandidateOnboardingDetail(CandidateDetail):
-    """
-    Extended candidate detail view
-    """
+    title = _("Candidate Details")
+    model = onboarding_models.OnboardingCandidate
+    header = {"title": "get_full_name", "subtitle": "get_email", "avatar": "get_avatar"}
 
     body = [
         (_("Gender"), "gender"),
@@ -517,14 +395,57 @@ class CandidateOnboardingDetail(CandidateDetail):
     ]
 
     cols = {"task_fetch": 12}
+    action_method = ""
+
+    actions = [
+        {
+            "action": _("Allocations"),
+            "icon": "clipboard-outline",
+            "attrs": """
+                    class="oh-btn oh-btn--light-bkg"
+                    hx-get = "{onboarding_stage__allocation_path}"
+                    data-toggle="oh-modal-toggle"
+                    data-target="#allocationModal"
+                    hx-target="#allocationModalBody"
+                """,
+        },
+        {
+            "action": _("Send Mail"),
+            "icon": "mail-open-outline",
+            "attrs": """
+                    class="oh-btn oh-btn--light-bkg"
+                    hx-get = "{get_send_mail}"
+                    data-toggle="oh-modal-toggle"
+                    data-target="#objectDetailsModal"
+                    hx-target="#objectDetailsModalTarget"
+                """,
+        },
+        {
+            "action": _("View Note"),
+            "icon": "newspaper-outline",
+            "attrs": """
+                    class="oh-btn oh-btn--light-bkg oh-activity-sidebar__open"
+                    hx-get="{get_view_note_url}"
+                    data-target="#activitySidebar"
+                    hx-target="#activitySidebar"
+                    onclick="$('#activitySidebar').addClass('oh-activity-sidebar--show')"
+                """,
+        },
+    ]
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self.ordered_ids_key = (
+            f"ordered_ids_{recruitment_models.Candidate.__name__.lower()}"
+        )
 
     def get(self, request, *args, **kwargs):
         instance = self.get_object()
         if instance and instance.onboarding_stage:
-            self.ordered_ids_key = f"ordered_ids_{self.model.__name__.lower()}{instance.onboarding_stage.onboarding_stage_id.pk}"
+            self.ordered_ids_key = (
+                f"ordered_ids_{recruitment_models.Candidate.__name__.lower()}"
+                f"{instance.onboarding_stage.onboarding_stage_id.pk}"
+            )
         response = super().get(request, *args, **kwargs)
         return response
 
@@ -619,7 +540,7 @@ class CandidateList(HorillaListView):
         #             hx-get="{candidate_id__get_document_request}"
         #             data-target="#genericModal"
         #             hx-target="#genericModalBody"
-        #             class="oh-btn oh-btn--danger-outline oh-btn--light-bkg w-100"
+        #             class="oh-btn oh-btn--danger-outline oh-btn--light-bkg"
         #             data-toggle="oh-modal-toggle"
         #         """,
         # },
@@ -763,8 +684,12 @@ class CandidateList(HorillaListView):
         # request-local and never leaks between requests.
         dynamic_columns = []
         dynamic_toggle_labels = {}
+        dynamic_header_attrs = {}
         for task in tasks:
-            dynamic_toggle_labels[f"get_{task.pk}_task"] = task.task_title
+            col_key = f"get_{task.pk}_task"
+            dynamic_toggle_labels[col_key] = task.task_title
+            col_width = max(150, len(task.task_title) * 7 + 130)
+            dynamic_header_attrs[col_key] = f'style="width:{col_width}px !important;"'
             dynamic_columns.append(
                 (
                     f"""
@@ -772,7 +697,7 @@ class CandidateList(HorillaListView):
                             <span class="px-2 py-1 text-xs">
                                 {task.task_title}
                             </span>
-                            <div class="hidden group-hover:flex items-center transition duration-300 gap-1 p-1 rounded z-10 bg-white"
+                            <div class="flex items-center transition duration-300 gap-1 p-1 rounded z-10 bg-white"
                                 onclick="event.stopPropagation()"
                             >
                                 <button
@@ -798,7 +723,7 @@ class CandidateList(HorillaListView):
                             </div>
                         </div>
                     """,
-                    f"get_{task.pk}_task",
+                    col_key,
                 )
             )
         dynamic_columns.append(
@@ -831,6 +756,7 @@ class CandidateList(HorillaListView):
         self.columns = self.columns + dynamic_columns
         self.default_columns = self.default_columns + dynamic_columns
         self.toggle_labels = {**self.toggle_labels, **dynamic_toggle_labels}
+        self.header_attrs = {**self.header_attrs, **dynamic_header_attrs}
 
         context = super().get_context_data(**kwargs)
         context["stage"] = onboarding_models.OnboardingStage.objects.filter(
@@ -852,6 +778,8 @@ class CandidateKanbanView(HorillaKanbanView):
     group_key = "onboarding_stage__onboarding_stage_id"
     records_per_page = 10
     show_kanban_confirmation = False
+    # The tab badge counts candidates (set server-side), not stage columns
+    records_count_in_tab = False
     filter_keys_to_remove = ["onboarding_stage_id", "rec_id", "recruitment_id"]
     filter_class = onboarding_filters.KanbanCandidateFilter
     group_filter_class = onboarding_filters.OnboardingStageFilter

@@ -10,13 +10,13 @@ from django.urls import reverse, reverse_lazy
 from django.utils.decorators import method_decorator
 from django.utils.translation import gettext_lazy as _
 
-from attendance.cbv.tab_shell import AttendanceTabContentShell
 from horilla_views.cbv_methods import login_required, permission_required
 from horilla_views.generic.cbv.views import (
     HorillaDetailedView,
     HorillaFormView,
     HorillaListView,
     HorillaNavView,
+    HorillaTabContentShell,
     HorillaTabView,
     TemplateView,
 )
@@ -275,19 +275,19 @@ class FineNav(_LoanTabNavBase):
         self._set_create_attrs("fine-create-form")
 
 
-class LoanTabShell(AttendanceTabContentShell):
+class LoanTabShell(HorillaTabContentShell):
     nav_url_name = "loan-nav"
     container_id = "loanListContainer"
     tabs_root_id = "loan-generic-tab-view"
 
 
-class AdvancedSalaryTabShell(AttendanceTabContentShell):
+class AdvancedSalaryTabShell(HorillaTabContentShell):
     nav_url_name = "advanced-salary-nav"
     container_id = "advancedSalaryListContainer"
     tabs_root_id = "loan-generic-tab-view"
 
 
-class FineTabShell(AttendanceTabContentShell):
+class FineTabShell(HorillaTabContentShell):
     nav_url_name = "fine-nav"
     container_id = "fineListContainer"
     tabs_root_id = "loan-generic-tab-view"
@@ -333,7 +333,9 @@ class LoanDetailView(HorillaDetailedView):
         loan = LoanAccount.objects.filter(id=pk).first()
         if not loan:
             return context
-        installments = list(loan.deduction_ids.all())
+        # The M2M has no order of its own, so rows came back in the order they
+        # were created, which stops being due-date order once a schedule is rebuilt.
+        installments = list(loan.deduction_ids.order_by("one_time_date", "pk"))
         self._attach_installment_payslips(installments)
         loan_id = self.request.GET.get("loan_id")
         ded_id = self.request.GET.get("ded_id")

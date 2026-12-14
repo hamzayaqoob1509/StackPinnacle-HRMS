@@ -7,19 +7,23 @@ This module is used to register forms for base module
 import calendar
 import ipaddress
 import os
+import re
 import uuid
 from datetime import date, datetime, timedelta
+from email.mime.image import MIMEImage
 from typing import Any
 
 import bleach
 from django import forms
 from django.apps import apps
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import get_user_model
 from django.contrib.auth.forms import SetPasswordForm, _unicode_ci_compare
 from django.contrib.auth.models import Group, Permission
 from django.contrib.auth.tokens import default_token_generator
 from django.contrib.sites.shortcuts import get_current_site
+from django.contrib.staticfiles import finders
 from django.core.exceptions import ValidationError
 from django.core.mail import EmailMultiAlternatives
 from django.core.validators import validate_ipv46_address
@@ -27,13 +31,18 @@ from django.db.models import Q
 from django.forms import DateInput, HiddenInput, TextInput
 from django.template import loader
 from django.template.loader import render_to_string
-from django.urls import reverse_lazy
+from django.urls import reverse, reverse_lazy
 from django.utils.encoding import force_bytes
 from django.utils.html import strip_tags
 from django.utils.http import urlsafe_base64_encode
 from django.utils.translation import gettext_lazy as _
 
-from base.methods import reload_queryset
+from base.methods import (
+    WEEKDAY_NAMES,
+    export_field_label,
+    get_session_company,
+    reload_queryset,
+)
 from base.models import (
     Announcement,
     AnnouncementComment,
@@ -251,6 +260,8 @@ class ModelForm(forms.ModelForm):
                         "placeholder": label,
                     }
                 )
+                if isinstance(widget, forms.NumberInput):
+                    widget.attrs.setdefault("min", 0)
 
             # Select fields
             elif isinstance(widget, forms.Select):
@@ -266,8 +277,9 @@ class ModelForm(forms.ModelForm):
                     {
                         "class": f"{existing_class} form-control",
                         "placeholder": label,
-                        "rows": 2,
+                        "rows": 4,
                         "cols": 40,
+                        "style": "height: auto;",
                     }
                 )
 
@@ -328,6 +340,8 @@ class Form(forms.Form):
                     field.widget.attrs.update(
                         {"class": "oh-input w-100", "placeholder": label}
                     )
+                if isinstance(widget, forms.NumberInput):
+                    widget.attrs.setdefault("min", 0)
             elif isinstance(widget, (forms.Select,)):
                 label = ""
                 if field.label is not None:
@@ -828,7 +842,7 @@ class JobPositionForm(ModelForm):
         ),
     )
 
-    cols = {"job_position": 12, "department_id": 12}
+    cols = {"job_position": 12, "department_id": 12, "headcount": 12}
 
     class Meta:
         """
@@ -915,15 +929,9 @@ class JobPositionMultiForm(ModelForm):
     JobPosition model's form
     """
 
-    department_id = HorillaMultiSelectField(
+    department_id = forms.ModelMultipleChoiceField(
         queryset=Department.objects.all(),
-        label=JobPosition._meta.get_field("department_id").verbose_name,
-        widget=forms.SelectMultiple(
-            attrs={
-                "class": "oh-select oh-select2 w-100",
-                "style": "height:45px;",
-            }
-        ),
+        label=_("Department"),
     )
 
     class Meta:
@@ -1287,7 +1295,7 @@ class RotatingWorkTypeAssignForm(ModelForm):
             "is_active": HiddenInput(),
         }
         labels = {
-            "is_active": _("Is Active"),
+            "is_active": _("Active"),
             "rotate_every_weekend": _("Rotate every weekend"),
             "rotate_every": _("Rotate every"),
         }
@@ -1334,7 +1342,7 @@ class RotatingWorkTypeAssignForm(ModelForm):
         ).first()
 
         self.errors.pop("employee_id", None)
-        if self.data.getlist("employee_id"):
+        if not self.data.getlist("employee_id"):
             raise ValidationError({"employee_id": _("This field is required")})
         super().clean()
         cleaned_data = super().clean()
@@ -1466,7 +1474,7 @@ class RotatingWorkTypeAssignUpdateForm(forms.ModelForm):
             "rotate_every_weekend": _("Rotate every weekend"),
             "rotate_every": _("Rotate every"),
             "based_on": _("Based on"),
-            "is_active": _("Is Active"),
+            "is_active": _("Active"),
         }
 
     def __init__(self, *args, **kwargs):
@@ -1496,6 +1504,7 @@ class RotatingWorkTypeAssignUpdateForm(forms.ModelForm):
             {
                 "class": "w-100 oh-input",
                 "style": " height:50px; border-radius:0;",
+                "min": 0,
             }
         )
         self.fields["based_on"].widget.attrs.update(
@@ -1732,9 +1741,15 @@ class EmployeeShiftScheduleForm(ModelForm):
     def clean(self):
         cleaned_data = super().clean()
         if apps.is_installed("attendance"):
-            auto_punch_out_enabled = self.cleaned_data["is_auto_punch_out_enabled"]
-            auto_punch_out_time = self.cleaned_data["auto_punch_out_time"]
-            end_time = self.cleaned_data["end_time"]
+            # .get(), not [...] -- a required field left blank (e.g. end_time)
+            # is already invalid and removed from cleaned_data by Django's own
+            # per-field validation at this point, so a direct lookup raises
+            # KeyError here instead of letting that field's own "required"
+            # error reach the form -- silently dropping every error alongside
+            # it instead of displaying them.
+            auto_punch_out_enabled = self.cleaned_data.get("is_auto_punch_out_enabled")
+            auto_punch_out_time = self.cleaned_data.get("auto_punch_out_time")
+            end_time = self.cleaned_data.get("end_time")
             if auto_punch_out_enabled:
                 if not auto_punch_out_time:
                     raise ValidationError(
@@ -1790,18 +1805,20 @@ class EmployeeShiftScheduleForm(ModelForm):
         Validation to day field
         """
         if not self.instance.pk:
-            days = self.cleaned_data["day"]
-            for day in days:
-                attendance = EmployeeShiftSchedule.objects.filter(
-                    day=day, shift_id=self.data["shift_id"]
-                ).first()
-                if attendance is not None:
-                    raise ValidationError(
-                        _("Shift schedule is already exist for {day}").format(
-                            day=_(day.day)
+            days = self.cleaned_data.get("day")
+            shift_id = self.data.get("shift_id")
+            if days and shift_id:
+                for day in days:
+                    attendance = EmployeeShiftSchedule.objects.filter(
+                        day=day, shift_id=shift_id
+                    ).first()
+                    if attendance is not None:
+                        raise ValidationError(
+                            _("Shift schedule is already exist for {day}").format(
+                                day=_(day.day)
+                            )
                         )
-                    )
-            if days.first() is None:
+            if not days or days.first() is None:
                 raise ValidationError(_("Employee not chosen"))
             return days.first()
 
@@ -1874,8 +1891,24 @@ class RotatingShiftForm(ModelForm):
             "base/rotating_shift/htmx/rotating_shift_as_p.html", context
         )
 
+    def _validate_consecutive_shifts(self):
+        """Back-to-back shifts in the rotation must differ (shift N != N+1)."""
+        shifts = []
+        for key, value in self.data.items():
+            match = re.fullmatch(r"shift(\d+)", key)
+            if match and value:
+                shifts.append((int(match.group(1)), key, str(value)))
+        shifts.sort()
+        for (_n, _prev_key, prev_value), (_m, key, value) in zip(shifts, shifts[1:]):
+            if value == prev_value:
+                self.add_error(
+                    key,
+                    _("The next shift must be different from the previous shift."),
+                )
+
     def clean(self):
         cleaned_data = super().clean()
+        self._validate_consecutive_shifts()
         additional_shifts = []
         model_fields = list(self.instance.__dict__.keys())
 
@@ -1961,7 +1994,7 @@ class RotatingShiftAssignForm(ModelForm):
         labels = {
             "rotating_shift_id": _("Rotating Shift"),
             "start_date": _("Start date"),
-            "is_active": _("Is Active"),
+            "is_active": _("Active"),
             "rotate_every_weekend": _("Rotate every weekend"),
             "rotate_every": _("Rotate every"),
         }
@@ -2122,7 +2155,7 @@ class RotatingShiftAssignUpdateForm(ModelForm):
             "rotate_every_weekend": _("Rotate every weekend"),
             "rotate_every": _("Rotate every"),
             "based_on": _("Based on"),
-            "is_active": _("Is Active"),
+            "is_active": _("Active"),
         }
 
     def __init__(self, *args, **kwargs):
@@ -2251,6 +2284,35 @@ class ShiftRequestForm(ModelForm):
         context = {"form": self}
         table_html = render_to_string("horilla_form.html", context)
         return table_html
+
+    def clean(self):
+        cleaned_data = super().clean()
+        employee = cleaned_data.get("employee_id")
+        start = cleaned_data.get("requested_date")
+        if not employee or not start:
+            return cleaned_data
+        # A permanent request has no end date, so it is open-ended.
+        end = (
+            None
+            if cleaned_data.get("is_permanent_shift")
+            else cleaned_data.get("requested_till")
+        )
+        existing = ShiftRequest.objects.filter(
+            employee_id=employee,
+            approved=True,
+            canceled=False,
+            reallocate_to__isnull=True,
+        ).exclude(pk=self.instance.pk)
+        if end:
+            existing = existing.filter(requested_date__lte=end)
+        existing = existing.filter(
+            Q(requested_till__isnull=True) | Q(requested_till__gte=start)
+        )
+        if existing.exists():
+            raise ValidationError(
+                _("An approved shift request already exists for the selected date(s).")
+            )
+        return cleaned_data
 
     def save(self, commit: bool = ...):
         if not self.instance.approved:
@@ -2513,7 +2575,12 @@ class ResetPasswordForm(SetPasswordForm):
             attrs={
                 "autocomplete": "new-password",
                 "placeholder": _("Enter Strong Password"),
-                "class": "oh-input oh-input--password w-100 mb-2",
+                "class": (
+                    "oh-input--password text-color-600 p-3 pr-[40px] w-full border "
+                    "border-dark-50 rounded-md mt-1 focus-visible:outline-0 "
+                    "placeholder:text-[#00000041] placeholder:font-medium text-xs "
+                    "[transition:.3s] focus:border-primary-600"
+                ),
             }
         ),
         help_text=_("Enter your new password."),
@@ -2525,7 +2592,12 @@ class ResetPasswordForm(SetPasswordForm):
             attrs={
                 "autocomplete": "new-password",
                 "placeholder": _("Re-Enter Password"),
-                "class": "oh-input oh-input--password w-100 mb-2",
+                "class": (
+                    "oh-input--password text-color-600 p-3 pr-[40px] w-full border "
+                    "border-dark-50 rounded-md mt-1 focus-visible:outline-0 "
+                    "placeholder:text-[#00000041] placeholder:font-medium text-xs "
+                    "[transition:.3s] focus:border-primary-600"
+                ),
             }
         ),
         help_text=_("Enter the same password as before, for verification."),
@@ -2536,7 +2608,16 @@ class ResetPasswordForm(SetPasswordForm):
             request = getattr(_thread_locals, "request", None)
             if request:
                 messages.success(request, _("Password changed successfully"))
-        return super().save()
+        user = super().save()
+        # Completing a reset here is exactly as valid a way to set your own
+        # password as the change-password form (base/views.py:change_password),
+        # which already clears this flag -- without it, an employee who sets
+        # their password via an emailed reset/invitation link would still be
+        # forced through /change-password/ on their very next login.
+        if hasattr(user, "is_new_employee") and user.is_new_employee:
+            user.is_new_employee = False
+            user.save(update_fields=["is_new_employee"])
+        return user
 
     def clean_confirm_password(self):
         """
@@ -2568,7 +2649,7 @@ excluded_fields = [
 class ShiftRequestColumnForm(forms.Form):
     model_fields = ShiftRequest._meta.get_fields()
     field_choices = [
-        (field.name, field.verbose_name)
+        (field.name, export_field_label(field.verbose_name))
         for field in model_fields
         if hasattr(field, "verbose_name") and field.name not in excluded_fields
     ]
@@ -2589,7 +2670,7 @@ class ShiftRequestColumnForm(forms.Form):
 class WorkTypeRequestColumnForm(forms.Form):
     model_fields = WorkTypeRequest._meta.get_fields()
     field_choices = [
-        (field.name, field.verbose_name)
+        (field.name, export_field_label(field.verbose_name))
         for field in model_fields
         if hasattr(field, "verbose_name") and field.name not in excluded_fields
     ]
@@ -2610,7 +2691,7 @@ class WorkTypeRequestColumnForm(forms.Form):
 class RotatingShiftAssignExportForm(forms.Form):
     model_fields = RotatingShiftAssign._meta.get_fields()
     field_choices = [
-        (field.name, field.verbose_name)
+        (field.name, export_field_label(field.verbose_name))
         for field in model_fields
         if hasattr(field, "verbose_name") and field.name not in excluded_fields
     ]
@@ -2632,7 +2713,7 @@ class RotatingShiftAssignExportForm(forms.Form):
 class RotatingWorkTypeAssignExportForm(forms.Form):
     model_fields = RotatingWorkTypeAssign._meta.get_fields()
     field_choices = [
-        (field.name, field.verbose_name)
+        (field.name, export_field_label(field.verbose_name))
         for field in model_fields
         if hasattr(field, "verbose_name") and field.name not in excluded_fields
     ]
@@ -2750,6 +2831,24 @@ class DynamicMailConfForm(ModelForm):
     # def clean(self):
     #     from_mail = self.from_email
     #     return super().clean()
+    def full_clean(self):
+        """
+        `company_id` is a hidden field and the form never shows a hidden field's
+        errors, so a company that already has its mail server (the field is
+        unique) made Save fail without a word. Show that error on the form.
+        """
+        super().full_clean()
+        company_errors = self._errors.pop("company_id", None) if self._errors else None
+        for error in company_errors.as_data() if company_errors else []:
+            if error.code == "unique":
+                error = ValidationError(
+                    _(
+                        "A mail server is already set up for this company. "
+                        "Edit the existing one instead."
+                    )
+                )
+            self.add_error(None, error)
+
     def as_p(self):
         """
         Render the form fields as HTML table rows with Bootstrap styling.
@@ -2871,6 +2970,14 @@ class MultipleApproveConditionForm(ModelForm):
         "multi_approval_manager": 12,
     }
 
+    # "Contains" (icontains) is left out here deliberately -- every
+    # condition_field this form offers (base/models.py's FIELD_CHOICE) is a
+    # numeric/choice value (days, leave type, etc.), not free text, so a
+    # substring match never made sense as a selectable operator. Still kept
+    # in base/models.py's own CONDITION_CHOICE (the model field's full
+    # choice list), so an existing record already saved with it continues
+    # to display correctly via get_condition_operator() -- only new/edited
+    # conditions can no longer choose it from this form.
     CONDITION_CHOICE = [
         ("equal", _("Equal (==)")),
         ("notequal", _("Not Equal (!=)")),
@@ -2879,7 +2986,6 @@ class MultipleApproveConditionForm(ModelForm):
         ("gt", _("Greater Than (>)")),
         ("le", _("Less Than or Equal To (<=)")),
         ("ge", _("Greater Than or Equal To (>=)")),
-        ("icontains", _("Contains")),
     ]
 
     multi_approval_manager = forms.ChoiceField(
@@ -2895,7 +3001,7 @@ class MultipleApproveConditionForm(ModelForm):
                 "class": "oh-select oh-select-2 mb-2",
                 "hx-trigger": "change",
                 "hx-target": "#conditionValueDiv",
-                "hx-get": "condition-value-fields",
+                "hx-get": reverse_lazy("condition-value-fields"),
             },
         ),
         label=_("Condition Operator"),
@@ -2910,9 +3016,11 @@ class MultipleApproveConditionForm(ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        choices = [("reporting_manager_id", _("Reporting Manager"))] + [
-            (employee.pk, str(employee)) for employee in Employee.objects.all()
-        ]
+        choices = (
+            [("", "---------")]
+            + [("reporting_manager_id", _("Reporting Manager"))]
+            + [(employee.pk, str(employee)) for employee in Employee.objects.all()]
+        )
         self.fields["multi_approval_manager"].choices = choices
 
 
@@ -2963,6 +3071,7 @@ class AnnouncementForm(ModelForm):
         "employees": 12,
         "department": 12,
         "job_position": 12,
+        "is_visible_to_all": 12,
     }
 
     required_fields = ["description"]
@@ -2996,6 +3105,16 @@ class AnnouncementForm(ModelForm):
         self.fields["disable_comments"].widget.attrs.update(
             {"hx-on:click": "togglePublicComments()"}
         )
+        # Move it right under Expiry date, ahead of the targeting fields it
+        # toggles the visibility of.
+        is_visible_to_all_field = self.fields.pop("is_visible_to_all")
+        field_items = list(self.fields.items())
+        insert_at = (
+            next(i for i, (name, _) in enumerate(field_items) if name == "expire_date")
+            + 1
+        )
+        field_items.insert(insert_at, ("is_visible_to_all", is_visible_to_all_field))
+        self.fields = dict(field_items)
         if not self.instance.pk:
             request = getattr(_thread_locals, "request", None)
             selected_company = (
@@ -3060,17 +3179,16 @@ class AnnouncementForm(ModelForm):
         departments_selected = self.cleaned_data.get("department")
         job_positions_selected = self.cleaned_data.get("job_position")
 
-        # Check if none of the three are selected
-        # if (
-        #     not employees_selected
-        #     and not departments_selected
-        #     and not job_positions_selected
-        # ):
-        #     raise forms.ValidationError(
-        #         _(
-        #             "You must select at least one of: Employees, Department, or Job Position."
-        #         )
-        #     )
+        if not cleaned_data.get("is_visible_to_all") and not (
+            employees_selected or departments_selected or job_positions_selected
+        ):
+            message = _(
+                "Select at least one of Employees, Department or Job "
+                "Position when Publish to all is disabled."
+            )
+            self.add_error("employees", message)
+            self.add_error("department", message)
+            self.add_error("job_position", message)
 
         return cleaned_data
 
@@ -3102,8 +3220,51 @@ class DriverForm(forms.ModelForm):
 UserModel = get_user_model()
 
 
+def find_reset_user(identifier):
+    """
+    The user a password reset is for, from what was typed in the forgot-password
+    form: a username, or an email address (the employee's personal or work
+    email, or the login's own). None when nothing matches, or when an email
+    matches more than one account -- then the username has to be used.
+    """
+    identifier = (identifier or "").strip()
+    if not identifier:
+        return None
+    user = HorillaUser.objects.filter(username=identifier).first()
+    if user:
+        return user
+    by_name = HorillaUser.objects.filter(username__iexact=identifier)
+    if by_name.count() == 1:
+        return by_name.first()
+    if "@" not in identifier:
+        return None
+    user_ids = set(
+        Employee._base_manager.filter(email__iexact=identifier).values_list(
+            "employee_user_id", flat=True
+        )
+    )
+    user_ids |= set(
+        Employee._base_manager.filter(
+            employee_work_info__email__iexact=identifier
+        ).values_list("employee_user_id", flat=True)
+    )
+    user_ids |= set(
+        HorillaUser.objects.filter(email__iexact=identifier).values_list(
+            "id", flat=True
+        )
+    )
+    user_ids.discard(None)
+    users = HorillaUser.objects.filter(id__in=user_ids, is_active=True)
+    return users.first() if users.count() == 1 else None
+
+
 class PassWordResetForm(forms.Form):
+    # A username or an email address; the field keeps its old name because the
+    # form is also posted by other callers (e.g. the employee invitation).
     email = forms.CharField()
+    # The address the reset link was sent to, set by save(); None when the
+    # account has no email address to send it to.
+    sent_to_email = None
 
     def send_mail(
         self,
@@ -3126,8 +3287,43 @@ class PassWordResetForm(forms.Form):
         if html_email_template_name is not None:
             html_email = loader.render_to_string(html_email_template_name, context)
             email_message.attach_alternative(html_email, "text/html")
+            # The company logo the HTML refers to as cid:company_logo
+            logo_path = context.get("logo_path")
+            if logo_path:
+                with open(logo_path, "rb") as logo_file:
+                    logo = MIMEImage(logo_file.read())
+                logo.add_header("Content-ID", "<company_logo>")
+                logo.add_header(
+                    "Content-Disposition",
+                    "inline",
+                    filename=os.path.basename(logo_path),
+                )
+                email_message.attach(logo)
 
         email_message.send()
+
+    @staticmethod
+    def get_branding(employee):
+        """
+        The name and logo the mail is sent under: the headquarters company
+        when WHITE_LABELLING is on, Horilla when it is off or there is no HQ
+        company.
+
+        Always the HQ company -- never the employee's own company or
+        whichever company a user has switched to in the company picker, so
+        a white-labelled client's mail always reads as coming from their
+        own organisation regardless of who triggers it.
+        """
+        name = "Horilla"
+        logo_path = finders.find("images/ui/horilla-sticker-round.png")
+        if getattr(settings, "WHITE_LABELLING", False):
+            company = Company.objects.filter(hq=True).last()
+            if company:
+                name = company.company
+                icon = company.icon
+                if icon and os.path.exists(icon.path):
+                    logo_path = icon.path
+        return name, logo_path
 
     def get_users(self, email):
         """
@@ -3154,8 +3350,8 @@ class PassWordResetForm(forms.Form):
     def save(
         self,
         domain_override=None,
-        subject_template_name="registration/password_reset_subject.txt",
-        email_template_name="registration/password_reset_email.html",
+        subject_template_name="base/mail_templates/password_reset_subject.txt",
+        email_template_name="base/mail_templates/password_reset_email.txt",
         use_https=False,
         token_generator=default_token_generator,
         from_email=None,
@@ -3167,8 +3363,9 @@ class PassWordResetForm(forms.Form):
         Generate a one-use only link for resetting password and send it to the
         user.
         """
-        username = self.cleaned_data["email"]
-        user = HorillaUser.objects.get(username=username)
+        user = find_reset_user(self.cleaned_data["email"])
+        if user is None:
+            raise HorillaUser.DoesNotExist
         employee = user.employee_get
         email = employee.email
         work_mail = None
@@ -3204,14 +3401,25 @@ class PassWordResetForm(forms.Form):
             domain = current_site.domain
         if email:
             token = token_generator.make_token(user)
+            uid = urlsafe_base64_encode(force_bytes(user.pk))
+            protocol = "https" if use_https else "http"
+            company_name, logo_path = self.get_branding(employee)
             context = {
                 "email": email,
                 "domain": domain,
                 "site_name": site_name,
-                "uid": urlsafe_base64_encode(force_bytes(user.pk)),
+                "uid": uid,
                 "user": user,
                 "token": token,
-                "protocol": "https" if use_https else "http",
+                "protocol": protocol,
+                "first_name": getattr(employee, "employee_first_name", "") or "",
+                "reset_url": f"{protocol}://{domain}"
+                + reverse(
+                    "password_reset_confirm", kwargs={"uidb64": uid, "token": token}
+                ),
+                "valid_hours": settings.PASSWORD_RESET_TIMEOUT // 3600,
+                "white_label_company_name": company_name,
+                "logo_path": logo_path,
                 **(extra_email_context or {}),
             }
             self.send_mail(
@@ -3222,6 +3430,7 @@ class PassWordResetForm(forms.Form):
                 email,
                 html_email_template_name=html_email_template_name,
             )
+            self.sent_to_email = email
 
 
 def validate_ip_or_cidr(value):
@@ -3347,27 +3556,59 @@ class HolidayForm(ModelForm):
             )
         return end_date
 
+    available_for_all = forms.BooleanField(
+        label=_("Available for All"),
+        required=False,
+        initial=True,
+        widget=forms.CheckboxInput(attrs={"class": "oh-switch__checkbox"}),
+    )
+
+    def clean(self):
+        cleaned_data = super().clean()
+        if cleaned_data.get("available_for_all"):
+            cleaned_data["department"] = Department.objects.none()
+            cleaned_data["job_position"] = JobPosition.objects.none()
+            cleaned_data["employees"] = Employee.objects.none()
+        elif not (
+            cleaned_data.get("department")
+            or cleaned_data.get("job_position")
+            or cleaned_data.get("employees")
+        ):
+            self.add_error(
+                "department",
+                _(
+                    "Select at least one department, job position or employee, "
+                    "or enable Available for All."
+                ),
+            )
+        return cleaned_data
+
     def save(self, commit=True):
         instance = super().save(commit=False)
         departments = self.cleaned_data.get("department")
         job_positions = self.cleaned_data.get("job_position")
         direct_employees = self.cleaned_data.get("employees")
-        instance.is_specific = bool(departments or job_positions or direct_employees)
+        instance.is_specific = not self.cleaned_data.get("available_for_all")
         instance.assigning_type = None
         if commit:
             instance.save()
             instance.department.set(departments or [])
             instance.job_position.set(job_positions or [])
             if instance.is_specific:
+                # Department / job position / employee selections are
+                # combined (union) into the concrete employee list.
                 condition = Q(pk__in=[])
                 if direct_employees:
                     condition |= Q(pk__in=direct_employees.values_list("pk", flat=True))
+                scope = Q(pk__in=[])
                 if departments:
-                    condition |= Q(employee_work_info__department_id__in=departments)
+                    scope |= Q(employee_work_info__department_id__in=departments)
                 if job_positions:
-                    condition |= Q(
-                        employee_work_info__job_position_id__in=job_positions
-                    )
+                    scope |= Q(employee_work_info__job_position_id__in=job_positions)
+                if instance.company_id_id:
+                    # a company-specific holiday only reaches that company
+                    scope &= Q(employee_work_info__company_id=instance.company_id)
+                condition |= scope
                 expanded = Employee.objects.filter(condition, is_active=True).distinct()
                 instance.employees.set(expanded)
             else:
@@ -3392,6 +3633,7 @@ class HolidayForm(ModelForm):
             f"{self.Meta.model()._meta.get_field('end_date').verbose_name}"
         )
         self.fields["is_specific"].widget = forms.HiddenInput()
+        self.fields["is_specific"].required = False
         self.fields["assigning_type"].widget = forms.HiddenInput()
         self.fields["assigning_type"].required = False
         self.fields["department"].required = False
@@ -3401,6 +3643,28 @@ class HolidayForm(ModelForm):
         for fname in ("department", "job_position", "employees"):
             self.fields[fname].widget.attrs.update({"class": "oh-select oh-select-2"})
         reload_queryset(self.fields)
+        # Empty company means the holiday applies to every company.
+        company_field = self.fields["company_id"]
+        company_field.required = False
+        company_field.empty_label = _("All Companies")
+        if self.instance.pk:
+            self.initial["available_for_all"] = not self.instance.is_specific
+        elif not self.is_bound:
+            request = getattr(_thread_locals, "request", None)
+            self.initial.setdefault("company_id", get_session_company(request))
+        self.order_fields(
+            [
+                "name",
+                "start_date",
+                "end_date",
+                "recurring",
+                "available_for_all",
+                "department",
+                "job_position",
+                "employees",
+                "company_id",
+            ]
+        )
 
 
 class HolidaysColumnExportForm(forms.Form):
@@ -3484,6 +3748,7 @@ class PenaltyAccountForm(ModelForm):
     def __init__(self, *args, **kwargs):
         employee = kwargs.pop("employee", None)
         super().__init__(*args, **kwargs)
+        self.employee = employee
         if apps.is_installed("leave") and employee:
             LeaveType = get_horilla_model_class(app_label="leave", model="leavetype")
             available_leaves = employee.available_leave.all()
@@ -3491,6 +3756,68 @@ class PenaltyAccountForm(ModelForm):
                 id__in=available_leaves.values_list("leave_type_id", flat=True)
             )
             self.fields["leave_type_id"].queryset = assigned_leave_types
+
+    def clean(self):
+        """Reject deduct leaves that exceed the employee's available or carry forward balance."""
+        cleaned_data = super().clean()
+        leave_type = cleaned_data.get("leave_type_id")
+        minus_leaves = cleaned_data.get("minus_leaves")
+        if not (apps.is_installed("leave") and self.employee and leave_type):
+            return cleaned_data
+        if not minus_leaves:
+            return cleaned_data
+
+        self.instance.leave_type_id = leave_type
+        self.instance.minus_leaves = minus_leaves
+
+        available = self.employee.available_leave.filter(
+            leave_type_id=leave_type
+        ).first()
+        if not available:
+            raise ValidationError(
+                {
+                    "leave_type_id": _(
+                        "This employee has no balance for the selected leave type."
+                    )
+                }
+            )
+
+        unit = round(minus_leaves * 2) / 2
+        if cleaned_data.get("deduct_from_carry_forward"):
+            balance = available.carryforward_days
+            label = _("carry forward days")
+        else:
+            balance = available.available_days
+            label = _("available days")
+        if unit > balance:
+            raise ValidationError(
+                {
+                    "minus_leaves": _(
+                        "Deduct leaves cannot exceed the %(label)s (%(balance)s)."
+                    )
+                    % {"label": label, "balance": balance}
+                }
+            )
+        return cleaned_data
+
+
+class PenaltyAccountCreateForm(PenaltyAccountForm):
+    """
+    Form to add a penalty for an employee from the Penalty tab.
+    """
+
+    employee_id = forms.ModelChoiceField(
+        queryset=Employee.objects.filter(is_active=True),
+        label=_("Employee"),
+    )
+    field_order = ["employee_id"]
+
+    def clean(self):
+        employee = self.cleaned_data.get("employee_id")
+        self.employee = employee
+        if employee:
+            self.instance.employee_id = employee
+        return super().clean()
 
 
 # ---------------------------------------------------------------------------
@@ -3500,13 +3827,86 @@ class PenaltyAccountForm(ModelForm):
 
 class RosterCellUpdateForm(ModelForm):
     """
-    Inline HTMX form for updating a single roster cell (shift / day-off / notes).
+    Inline HTMX form for updating a single roster cell (shift / day-off / times / notes).
+
+    Parameters:
+        cell_date: the date of the cell being edited.
     """
 
     class Meta:
         model = Roster
-        fields = ["shift", "is_off", "is_published", "notes"]
+        fields = [
+            "shift",
+            "is_off",
+            "is_published",
+            "notes",
+            "start_time",
+            "end_time",
+            "minimum_working_hour",
+        ]
+        widgets = {
+            "start_time": forms.TimeInput(
+                format="%H:%M", attrs={"type": "time", "class": "oh-input w-100"}
+            ),
+            "end_time": forms.TimeInput(
+                format="%H:%M", attrs={"type": "time", "class": "oh-input w-100"}
+            ),
+            "minimum_working_hour": forms.TextInput(
+                attrs={"class": "oh-input w-100", "placeholder": "HH:MM"}
+            ),
+        }
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, cell_date=None, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields["shift"].required = False
+        self.cell_date = cell_date
+        for name in ("shift", "start_time", "end_time", "minimum_working_hour"):
+            self.fields[name].required = False
+        self.fields["start_time"].initial = None
+        self.fields["end_time"].initial = None
+
+    def schedule_map(self):
+        """
+        The schedule of every shift on the weekday of the cell.
+
+        Returns:
+            dict of shift id (as text) to {"start", "end", "min"} strings. Shifts
+            with no schedule that weekday are left out.
+        """
+        schedules = EmployeeShiftSchedule.objects.filter(
+            day__day=WEEKDAY_NAMES[self.cell_date.weekday()]
+        )
+        return {
+            str(schedule.shift_id_id): {
+                "start": schedule.start_time.strftime("%H:%M"),
+                "end": schedule.end_time.strftime("%H:%M"),
+                "min": schedule.minimum_working_hour,
+            }
+            for schedule in schedules
+        }
+
+    def clean(self):
+        cleaned = super().clean()
+        if self.cell_date and self.cell_date < date.today():
+            raise forms.ValidationError(_("Dates before today cannot be changed."))
+        if cleaned.get("is_off"):
+            cleaned["shift"] = None
+            cleaned["start_time"] = None
+            cleaned["end_time"] = None
+            cleaned["minimum_working_hour"] = None
+            return cleaned
+        shift = cleaned.get("shift")
+        if not shift:
+            self.add_error("shift", _("Choose a shift or mark the day off."))
+            return cleaned
+        if str(shift.pk) in self.schedule_map():
+            cleaned["start_time"] = None
+            cleaned["end_time"] = None
+            cleaned["minimum_working_hour"] = None
+            return cleaned
+        for name in ("start_time", "end_time", "minimum_working_hour"):
+            if not cleaned.get(name):
+                self.add_error(
+                    name,
+                    _("Required: this shift has no schedule for this weekday."),
+                )
+        return cleaned

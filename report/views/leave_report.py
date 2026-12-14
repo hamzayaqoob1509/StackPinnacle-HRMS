@@ -379,13 +379,14 @@ if apps.is_installed("leave"):
             LEAVE_STATUS = {
                 "requested": "Requested",
                 "approved": "Approved",
+                "cancel_requested": "Cancel Requested",
                 "cancelled": "Cancelled",
                 "rejected": "Rejected",
             }
             data_list = [
                 {
                     "Name": f"{item['employee_id__employee_first_name']} {item['employee_id__employee_last_name']}",
-                    "Badge Id": item["employee_id__badge_id"] or "-",
+                    "Badge ID": item["employee_id__badge_id"] or "-",
                     "Gender": choice_gender.get(item["employee_id__gender"]),
                     "Email": item["employee_id__email"],
                     "Phone": item["employee_id__phone"],
@@ -488,7 +489,7 @@ if apps.is_installed("leave"):
             data_list = [
                 {
                     "Name": f"{item['employee_id__employee_first_name']} {item['employee_id__employee_last_name']}",
-                    "Badge Id": item["employee_id__badge_id"] or "-",
+                    "Badge ID": item["employee_id__badge_id"] or "-",
                     "Gender": choice_gender.get(item["employee_id__gender"]),
                     "Email": item["employee_id__email"],
                     "Phone": item["employee_id__phone"],

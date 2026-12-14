@@ -66,6 +66,9 @@ class AssetGeneralSetting(HorillaModel):
     objects = HorillaCompanyManager()
 
     def company_col(self):
+        """
+        This method for get custom column for company.
+        """
         if self.company_id:
             return self.company_id.company
         return "All Company"
@@ -131,6 +134,9 @@ class AssetLot(HorillaModel):
         )
 
     def detail_actions(self):
+        """
+        This method for get custom column for detail view actions.
+        """
         return render_template(
             path="cbv/asset_batch_no/detail_actions.html",
             context={"instance": self},
@@ -214,6 +220,7 @@ class Asset(HorillaModel):
 
     @property
     def is_expired(self):
+        """Whether the asset's expiry date has passed."""
         return bool(self.expiry_date and self.expiry_date < timezone.now().date())
 
     def current_assignees(self):
@@ -225,9 +232,23 @@ class Asset(HorillaModel):
 
     @property
     def available_count(self):
+        """
+        Number of this asset's items that are available.
+
+        Returns:
+            int: The queryset's `annotated_available_count` when present,
+            otherwise a count taken from the asset's items.
+        """
+        annotated = getattr(self, "annotated_available_count", None)
+        if annotated is not None:
+            return annotated
         return self.asset_items.filter(status="Available").count()
 
     class Meta:
+        """
+        Meta class for Asset model.
+        """
+
         ordering = ["-created_at"]
         verbose_name = _("Asset")
         verbose_name_plural = _("Assets")
@@ -236,6 +257,9 @@ class Asset(HorillaModel):
         return f"{self.asset_tracking_id}-{self.asset_name}"
 
     def asset_name_display(self):
+        """
+        This method for get custom column for asset name.
+        """
         return self.asset_name
 
     def action_column(self):
@@ -253,7 +277,12 @@ class Asset(HorillaModel):
 
         if self.quantity > 1:
             label = self.get_asset_status_display()
-            label = f"{label}<span class='inline-block border-2 border-solid rounded font-bold text-[0.8rem] px-2 py-1 text-[hsl(8,77%,56%)] border-[hsl(8,77%,56%)] ms-5' title='{self.available_count} of {self.quantity} Available'>{self.available_count}/{self.quantity}</span>"
+            label = (
+                f"<span class='whitespace-nowrap'>{label}"
+                f"<span class='text-[0.8rem] text-gray-500 ms-1' "
+                f"title='{self.available_count} of {self.quantity} Available'>"
+                f"· {self.available_count}/{self.quantity}</span></span>"
+            )
             return label
         return self.get_asset_status_display()
 
@@ -295,6 +324,10 @@ class Asset(HorillaModel):
         """
         url = reverse_lazy("asset-update", kwargs={"pk": self.pk})
         return url
+
+    def ledger_url(self):
+        """The url of this asset's ledger."""
+        return reverse_lazy("asset-ledger", kwargs={"pk": self.pk})
 
     def get_delete_url(self):
         """
@@ -352,17 +385,6 @@ class Asset(HorillaModel):
         if new_status != self.asset_status:
             self.asset_status = new_status
             Asset.objects.entire().filter(pk=self.pk).update(asset_status=new_status)
-
-    def asset_items_action(self):
-        """
-        This method for get custom column for viewing this asset's items.
-        """
-        if self.quantity <= 1:
-            return ""
-        return render_template(
-            path="cbv/asset/asset_items_action.html",
-            context={"instance": self},
-        )
 
     def clean(self):
         existing_asset = Asset.objects.filter(
@@ -476,6 +498,10 @@ class AssetDocuments(HorillaModel):
     objects = models.Manager()
 
     class Meta:
+        """
+        Meta class for AssetDocuments model.
+        """
+
         verbose_name = _("Asset Document")
         verbose_name_plural = _("Asset Documents")
 
@@ -503,6 +529,7 @@ class AssetAssignment(HorillaModel):
         ("Minor damage", _("Minor damage")),
         ("Major damage", _("Major damage")),
         ("Healthy", _("Healthy")),
+        ("Lost", _("Lost")),
     ]
     asset_id = models.ForeignKey(
         Asset, on_delete=models.PROTECT, verbose_name=_("Asset")
@@ -673,16 +700,41 @@ class AssetAssignment(HorillaModel):
         url = reverse("asset-allocation-detail-view", kwargs={"pk": self.pk})
         return url
 
+    def open_service_request(self):
+        """
+        Returns this allocation's currently open (Requested/In Progress)
+        service request, if any.
+        """
+
+        return (
+            self.service_requests.filter(status__in=["Requested", "In Progress"])
+            .order_by("-id")
+            .first()
+        )
+
+    def service_history_display(self):
+        """
+        Custom column rendering every service request ever raised against
+        this allocation, newest first. Read-only -- editing a request's
+        status happens on that request's own detail view.
+        """
+
+        return render_template(
+            path="cbv/request_and_allocation/service_request_history.html",
+            context={
+                "assignment": self,
+                "service_requests": self.service_requests.all(),
+            },
+        )
+
     def asset_detail_status(self):
         """
         Asset tab detail status
         """
 
         return (
-            format_lazy(
-                '<span class="link-primary">{}</span>', _("Requested to return")
-            )
-            if self.return_request
+            format_lazy('<span class="link-primary">{}</span>', _("Service Requested"))
+            if self.open_service_request()
             else format_lazy(
                 '<span style = "color : yellowgreen;">{}</span>', _("In use")
             )
@@ -696,9 +748,9 @@ class AssetAssignment(HorillaModel):
             status = format_lazy(
                 '<span style = "color : red;" >{}</span>', _("Returned")
             )
-        elif self.return_request:
+        elif self.open_service_request():
             status = format_lazy(
-                '<span class="link-primary">{}</span>', _("Requested to return")
+                '<span class="link-primary">{}</span>', _("Service Requested")
             )
         else:
             status = format_lazy(
@@ -710,9 +762,14 @@ class AssetAssignment(HorillaModel):
         """
         Return subtitle containing both department and job position information.
         """
-        return f"{self.assigned_to_employee_id.get_department()} / {self.assigned_to_employee_id.get_job_position()}"
+        department = self.assigned_to_employee_id.get_department()
+        job_position = self.assigned_to_employee_id.get_job_position()
+        return f"{department} / {job_position}"
 
     def status_display(self):
+        """
+        This method for get custom column for asset status.
+        """
         status = self.asset_id.get_asset_status_display()
         color_class = "oh-dot--warning"  # Adjust based on your status
         return format_html(
@@ -723,6 +780,9 @@ class AssetAssignment(HorillaModel):
         )
 
     def assigned_date_display(self):
+        """
+        This method for get custom column for assigned date.
+        """
         date_col = self.assigned_date
         color_class = "oh-dot--success"  # Adjust based on your status
         return format_html(
@@ -733,10 +793,17 @@ class AssetAssignment(HorillaModel):
         )
 
     def get_asset_of_offboarding_employee(self):
-        url = f"{reverse('asset-request-allocation-view')}?assigned_to_employee_id={self.assigned_to_employee_id.id}"
-        return url
+        """
+        This method for get custom column for the offboarding employee's asset link.
+        """
+        base_url = reverse("asset-request-allocation-view")
+        employee_id = self.assigned_to_employee_id.id
+        return f"{base_url}?assigned_to_employee_id={employee_id}"
 
     def get_send_mail_employee_link(self):
+        """
+        This method for get custom column for the send-mail action link.
+        """
         if not self.assigned_to_employee_id:
             return ""
         url = reverse(
@@ -762,6 +829,9 @@ class AssetAssignment(HorillaModel):
         return html
 
     def days_left_display(self):
+        """
+        This method for get custom column for days left until expiry.
+        """
         expiry = self.asset_id.expiry_date
         if not expiry:
             return "—"
@@ -778,6 +848,9 @@ class AssetAssignment(HorillaModel):
         return format_html("<span class='link-success'>{} days left</span>", delta)
 
     def reassign_action(self):
+        """
+        This method for get custom column for the reassign action.
+        """
         url = reverse("asset-reassign", kwargs={"pk": self.pk})
         return format_html(
             "<a class='oh-btn oh-btn--secondary oh-btn--sm'"
@@ -874,7 +947,9 @@ class AssetRequest(HorillaModel):
         """
         Return subtitle containing both department and job position information.
         """
-        return f"{self.requested_employee_id.get_department()} / {self.requested_employee_id.get_job_position()}"
+        department = self.requested_employee_id.get_department()
+        job_position = self.requested_employee_id.get_job_position()
+        return f"{department} / {job_position}"
 
     def detail_view_asset_request(self):
         """
@@ -901,6 +976,9 @@ class AssetRequestComment(HorillaModel):
         return f"{self.comment}"
 
     def status_html_class(self):
+        """
+        This method for get custom column for status.
+        """
         COLOR_CLASS = {
             "Approved": "oh-dot--success",
             "Requested": "oh-dot--info",
@@ -917,3 +995,243 @@ class AssetRequestComment(HorillaModel):
             "color": COLOR_CLASS.get(status),
             "link": LINK_CLASS.get(status),
         }
+
+
+class AssetServiceRequest(HorillaModel):
+    """
+    A service complaint an employee raises against an asset allocation.
+    """
+
+    STATUS = [
+        ("Requested", _("Requested")),
+        ("In Progress", _("In Progress")),
+        ("Completed", _("Completed")),
+        ("Rejected", _("Rejected")),
+        ("Returned", _("Returned")),
+    ]
+    # Status stepper shown on the detail view.
+    STEPPER_STATUS = [
+        ("Requested", "Requested"),
+        ("In Progress", "In Progress"),
+        ("Completed", "Completed"),
+        ("Rejected", "Rejected"),
+    ]
+    assignment_id = models.ForeignKey(
+        AssetAssignment,
+        on_delete=models.CASCADE,
+        related_name="service_requests",
+        verbose_name=_("Asset Allocation"),
+    )
+    requested_employee_id = models.ForeignKey(
+        Employee,
+        on_delete=models.PROTECT,
+        related_name="asset_service_requests",
+        verbose_name=_("Requested By"),
+    )
+    request_date = models.DateField(auto_now_add=True)
+    issue_description = models.TextField(max_length=255, verbose_name=_("Description"))
+    status = models.CharField(max_length=30, choices=STATUS, default="Requested")
+    resolved_by_employee_id = models.ForeignKey(
+        Employee,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="resolved_service_requests",
+        verbose_name=_("Resolved By"),
+    )
+    resolved_date = models.DateField(
+        null=True, blank=True, verbose_name=_("Resolved Date")
+    )
+    objects = HorillaCompanyManager(
+        "requested_employee_id__employee_work_info__company_id"
+    )
+
+    class Meta:
+        """Meta class for AssetServiceRequest model"""
+
+        ordering = ["-id"]
+        verbose_name = _("Asset Service Request")
+        verbose_name_plural = _("Asset Service Requests")
+
+    def __str__(self):
+        return f"{self.assignment_id.asset_id} --- {self.requested_employee_id} --- {self.status}"
+
+    def row_status_class(self):
+        """
+        Row colour class matching the status legend on the service request list.
+        """
+
+        return {
+            "Requested": "row-status--blue",
+            "In Progress": "row-status--orange",
+            "Completed": "row-status--yellow",
+            "Rejected": "row-status--red",
+            "Returned": "row-status--gray",
+        }.get(self.status, "")
+
+    def status_col(self):
+        """
+        This method for get custom column for status.
+        """
+
+        return render_template(
+            path="cbv/request_and_allocation/service_request_status.html",
+            context={"instance": self},
+        )
+
+    def status_edit_display(self):
+        """
+        Custom column for the detail view's status stepper -- editable
+        for managers (self-submits back to the detail view), a read-only
+        badge for everyone else.
+        """
+
+        return render_template(
+            path="cbv/request_and_allocation/forms/service_request_status_edit.html",
+            context={"instance": self},
+        )
+
+    def notes_display(self):
+        """
+        Custom column for the detail view's notes log -- every note ever
+        added on this request, newest first.
+        """
+
+        return render_template(
+            path="cbv/request_and_allocation/forms/service_request_notes.html",
+            context={"instance": self, "notes": self.notes.all()},
+        )
+
+    def list_action_col(self):
+        """
+        Custom column for the Service Request list's action buttons --
+        History, Add Note, and Return.
+        """
+
+        return render_template(
+            path="cbv/request_and_allocation/service_request_list_action.html",
+            context={"instance": self},
+        )
+
+    def service_request_subtitle(self):
+        """
+        Return subtitle containing both department and job position information.
+        """
+        return f"{self.requested_employee_id.get_department()} / {self.requested_employee_id.get_job_position()}"
+
+    def detail_view_url(self):
+        """
+        URL to this request's own detail view.
+        """
+        return reverse("asset-service-request-detail-view", kwargs={"pk": self.id})
+
+    def history_view_url(self):
+        """
+        URL to the full service-request history of the allocation this
+        request belongs to.
+        """
+        return reverse(
+            "asset-service-request-history", kwargs={"pk": self.assignment_id_id}
+        )
+
+    def add_note_url(self):
+        """
+        URL to the standalone add-note modal for this request.
+        """
+        return reverse("asset-service-request-add-note", kwargs={"pk": self.id})
+
+    def return_url(self):
+        """
+        URL to the existing manager return form for the allocation this
+        request belongs to.
+        """
+        return reverse(
+            "asset-allocate-return", kwargs={"assignment_id": self.assignment_id_id}
+        )
+
+
+class AssetServiceRequestNote(HorillaModel):
+    """
+    A note left on a service request. There can be several over its
+    lifetime -- e.g. one added while In Progress, another on Completed.
+    """
+
+    request_id = models.ForeignKey(
+        AssetServiceRequest, on_delete=models.CASCADE, related_name="notes"
+    )
+    employee_id = models.ForeignKey(Employee, on_delete=models.CASCADE)
+    note = models.TextField(verbose_name=_("Note"))
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        """Meta class for AssetServiceRequestNote model"""
+
+        ordering = ["-created_at"]
+        verbose_name = _("Service Request Note")
+        verbose_name_plural = _("Service Request Notes")
+
+    def __str__(self):
+        return f"{self.note}"
+
+
+class AssetEvent(HorillaModel):
+    """
+    Something in an asset's life that the other tables do not keep: a move to
+    or from another asset, a service request taken in hand, or who processed
+    a return. The ledger merges these with what the tables hold.
+    """
+
+    TYPES = [
+        ("reassigned_out", _("Reassigned Out")),
+        ("reassigned_in", _("Reassigned In")),
+        ("service_in_progress", _("Service In Progress")),
+        ("returned_by", _("Returned By")),
+    ]
+
+    asset_id = models.ForeignKey(
+        Asset,
+        on_delete=models.CASCADE,
+        related_name="ledger_events",
+        verbose_name=_("Asset"),
+    )
+    event_type = models.CharField(
+        max_length=30, choices=TYPES, verbose_name=_("Event Type")
+    )
+    event_date = models.DateTimeField(
+        default=timezone.now, verbose_name=_("Event Date")
+    )
+    employee_id = models.ForeignKey(
+        Employee,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="asset_ledger_events",
+        verbose_name=_("Employee"),
+    )
+    assignment_id = models.ForeignKey(
+        AssetAssignment,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="ledger_events",
+    )
+    service_request_id = models.ForeignKey(
+        AssetServiceRequest,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="ledger_events",
+    )
+    description = models.CharField(
+        max_length=255, blank=True, verbose_name=_("Description")
+    )
+
+    class Meta:
+        """Meta class for AssetEvent model"""
+
+        ordering = ["event_date", "pk"]
+        verbose_name = _("Asset Event")
+        verbose_name_plural = _("Asset Events")
+
+    def __str__(self):
+        return f"{self.asset_id} - {self.get_event_type_display()}"

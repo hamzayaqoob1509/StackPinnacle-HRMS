@@ -32,6 +32,12 @@ SUBMENUS = [
     #     "redirect": reverse("view-deduction"),
     #     "accessibility": "payroll.sidebar.deduction_accessibility",
     # },
+    # Temporarily hidden from the menu; the page itself is untouched.
+    # {
+    #     "menu": _("Contributions"),
+    #     "redirect": reverse("payroll-contribution-list"),
+    #     "accessibility": "payroll.sidebar.payslip_accessibility",
+    # },
     {
         "menu": _("Loans & Salary Advances"),
         "redirect": reverse("view-loan"),
@@ -73,6 +79,12 @@ SUBMENUS = [
         "match_prefixes": ["/payroll/filing-status-detail-view/"],
     },
     {
+        # The allowance and deduction report; its component pages are sub-paths of this URL.
+        "menu": _("Component Report"),
+        "redirect": reverse("payroll-component-report"),
+        "accessibility": "payroll.sidebar.payslip_accessibility",
+    },
+    {
         "menu": _("Configuration"),
         "redirect": reverse("payroll-settings-view"),
         "accessibility": "payroll.sidebar.payroll_settings_accessibility",
@@ -98,6 +110,10 @@ def allowance_accessibility(request, submenu, user_perms, *args, **kwargs):
 
 def deduction_accessibility(request, submenu, user_perms, *args, **kwargs):
     return request.user.has_perm("payroll.view_deduction")
+
+
+def payslip_accessibility(request, submenu, user_perms, *args, **kwargs):
+    return request.user.has_perm("payroll.view_payslip")
 
 
 def loan_accessibility(request, submenu, user_perms, *args, **kwargs):

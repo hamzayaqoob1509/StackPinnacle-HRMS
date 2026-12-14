@@ -37,6 +37,32 @@
             margin-top: 2px;
         }
 
+        .oh-report-template-item--active {
+            background-color: #fcedeb;
+        }
+
+        .oh-report-template-active-check {
+            color: #28a745 !important;
+            font-size: 15px;
+            flex-shrink: 0;
+        }
+
+        .oh-report-template-active-badge {
+            display: inline-flex;
+            align-items: center;
+            margin-left: 6px;
+            padding-left: 6px;
+            border-left: 1px solid rgba(255, 255, 255, 0.5);
+            font-size: 0.75rem;
+            color: rgba(255, 255, 255, 0.92);
+            font-weight: 400;
+            max-width: 140px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            vertical-align: middle;
+        }
+
         .oh-export-option {
             display: flex;
             align-items: center;
@@ -419,8 +445,24 @@
         /* Folded, vertical boxes (Available Fields / Columns): shrink to a
            thin strip and hide everything except the header, whose label
            rotates to read top-to-bottom -- the same "collapsed column"
-           look as an Odoo Kanban stage folded shut. */
-        #pivot-container .pvtAxisContainer.pvtUnused.oh-fields-collapsed,
+           look as an Odoo Kanban stage folded shut.
+           overflow:hidden is left off .pvtUnused specifically (unlike
+           .pvtRows) -- pivottable.js parents EVERY field's per-attribute
+           filter popup (.pvtFilterBox) as a sibling inside whichever axis
+           container originally built it, almost always Available Fields,
+           regardless of which axis the field pill itself is later dragged
+           to. Clipping that box here would hide a field's filter popup
+           even while its pill sits in Columns/Rows, any time Available
+           Fields happens to be folded -- not just its own remaining
+           pills, which are already fully hidden below via display:none
+           and so need no separate clipping anyway. */
+        #pivot-container .pvtAxisContainer.pvtUnused.oh-fields-collapsed {
+            width: 28px !important;
+            min-width: 28px !important;
+            max-width: 28px !important;
+            padding: 0 !important;
+        }
+
         #pivot-container .pvtAxisContainer.pvtRows.oh-columns-collapsed {
             width: 28px !important;
             min-width: 28px !important;
@@ -429,9 +471,9 @@
             padding: 0 !important;
         }
 
-        #pivot-container .pvtAxisContainer.pvtUnused.oh-fields-collapsed > *:not(.oh-fields-toggle-header),
-        #pivot-container .pvtAxisContainer.pvtRows.oh-columns-collapsed > *:not(.oh-fields-toggle-header),
-        #pivot-container .pvtAxisContainer.pvtCols.oh-rows-collapsed > *:not(.oh-fields-toggle-header) {
+        #pivot-container .pvtAxisContainer.pvtUnused.oh-fields-collapsed > *:not(.oh-fields-toggle-header):not(.pvtFilterBox),
+        #pivot-container .pvtAxisContainer.pvtRows.oh-columns-collapsed > *:not(.oh-fields-toggle-header):not(.pvtFilterBox),
+        #pivot-container .pvtAxisContainer.pvtCols.oh-rows-collapsed > *:not(.oh-fields-toggle-header):not(.pvtFilterBox) {
             display: none !important;
         }
 
@@ -567,40 +609,180 @@
            .oh-report-view-slot below -- so that whole conflict no longer
            applies and the aggregator picker just keeps its normal width. */
 
+        /* Groups "Choose Report" + "View As" (or just "View As" on the
+           single-model explorers) -- no card/background, just spacing;
+           sits directly on the page background like the rest of the
+           header area. */
+        .oh-report-controls {
+            display: inline-block;
+            margin: 12px 0 16px;
+        }
+
+        .oh-report-control-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 14px;
+        }
+
+        .oh-report-control-label,
+        .oh-report-controls .oh-report-view-slot label {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 18px;
+            font-weight: 600;
+            color: inherit;
+        }
+
+        .oh-report-controls ion-icon {
+            color: #e54f38;
+            font-size: 1.1rem;
+        }
+
         .oh-report-view-slot {
             display: flex;
             align-items: center;
             gap: 8px;
-            margin-bottom: 10px;
+            /* Always the last (or only) row inside .oh-report-controls now
+               -- .oh-report-control-row above carries the spacing between
+               rows, so this doesn't need its own trailing margin. */
+            margin-bottom: 0;
         }
 
-        .oh-report-view-slot label {
-            font-size: 13px;
-            font-weight: 600;
-            color: #4b5563;
-        }
-
-        .oh-report-view-slot select.pvtRenderer {
-            width: 170px;
-            min-width: 170px;
-            max-width: 170px;
+        /* #model-select ("Choose Report") and the relocated "View As"
+           renderer select are both .oh-select now, so the global Select2
+           auto-init (see htmxSelect2.js) replaces them with a
+           .select2-container sibling sized off whatever flex space is
+           available at init time -- pin both back to the same fixed
+           width instead, so they look like a matched pair (same style as
+           the Filter panel's own Select2 fields) rather than two
+           differently-sized boxes. !important overrides Select2's own
+           inline width style. */
+        #model-select.select2-hidden-accessible + .select2-container,
+        .oh-report-view-slot select.pvtRenderer.select2-hidden-accessible + .select2-container {
+            width: 200px !important;
         }
 
 /* ------------------------------------------------------------------ *
  * Multi-model explorers only (leave, payroll, pms, recruitment).
  *
  * These pages put a "Choose Report" row directly above the view slot, so
- * the slot's label matches that row's typography (16px semibold) and the
- * slot gains top spacing to separate the two. The single-model explorers
- * have no such row and keep the smaller 13px muted label.
+ * the slot gains top spacing to separate the two.
  * ------------------------------------------------------------------ */
 .oh-report--multi-model .oh-report-view-slot {
     margin-top: 14px;
 }
 
-.oh-report--multi-model .oh-report-view-slot label {
-    font-size: 16px;
-    font-weight: 600;
-    margin-right: 47px;
-    color: inherit;
+/* ------------------------------------------------------------------ *
+ * "v2" pivot table/grid restyle -- opt-in via .oh-report-table-v2 on
+ * #pivot-container, so only pages that add it (recruitment first) pick
+ * this up; the other report pages keep the old look until migrated too.
+ * The added ID+class combo outranks v1_styles.css's plain-class rules on
+ * the same elements, so no !important chase is needed beyond matching
+ * the handful that already carry one there.
+ * ------------------------------------------------------------------ */
+
+#pivot-container.oh-report-table-v2 {
+    border: 1px solid #ececec;
+    border-radius: 12px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+}
+
+/* Available Fields / Columns / Rows shelves -- softer divider than the
+   stock 2px slate-gray one, light card background instead of flat white. */
+#pivot-container.oh-report-table-v2 .pvtAxisContainer,
+#pivot-container.oh-report-table-v2 .pvtVals {
+    border: none !important;
+    border-right: 1px solid #ececec !important;
+    background-color: #fafbfc;
+}
+
+#pivot-container.oh-report-table-v2 .pvtRendererArea {
+    border: none !important;
+    background-color: #ffffff;
+    padding: 16px !important;
+}
+
+/* Field pills -- rounded chips with a subtle shadow instead of the flat,
+   square-cornered tags, so they read as draggable cards. Drag-handle dots
+   recolored to the brand accent to match. */
+#pivot-container.oh-report-table-v2 .pvtAxisContainer li span.pvtAttr {
+    background-color: #ffffff !important;
+    border: 1px solid #e3e5e8 !important;
+    border-radius: 8px !important;
+    margin: 4px 6px;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    transition: box-shadow 0.15s ease, border-color 0.15s ease;
+}
+
+#pivot-container.oh-report-table-v2 .pvtAxisContainer li span.pvtAttr:hover {
+    border-color: hsl(8, 77%, 56%) !important;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+
+#pivot-container.oh-report-table-v2 .pvtAxisContainer li span.pvtAttr::before {
+    background-color: hsl(8, 77%, 56%);
+    box-shadow:
+        0 -5px 0 hsl(8, 77%, 56%),
+        0 5px 0 hsl(8, 77%, 56%),
+        6px -5px 0 hsl(8, 77%, 56%),
+        6px 0 0 hsl(8, 77%, 56%),
+        6px 5px 0 hsl(8, 77%, 56%);
+}
+
+/* The actual report table -- consistent light borders and padding instead
+   of the stock mismatched colors/sizes (blue/teal headers, 12px/18px/10pt
+   font sizes all fighting each other across several v1_styles.css rules),
+   zebra striping, and a hover highlight using the brand accent. */
+#pivot-container.oh-report-table-v2 .pvtTable {
+    font-size: 14px;
+    border-collapse: separate;
+    border-spacing: 0;
+}
+
+/* True column header row only -- pivottable.js renders this report's
+   per-row attribute labels (Candidate/Phone/Email/...) as <th> too (see
+   below), since there's no aggregated value column in this flat list
+   view (cols: [], Count hidden), so thead/.pvtColLabel has to be
+   targeted specifically or every data row would get styled like a
+   repeated header. */
+#pivot-container.oh-report-table-v2 .pvtTable thead tr th,
+#pivot-container.oh-report-table-v2 .pvtColLabel {
+    background-color: #eef1f5 !important;
+    color: #1f2937;
+    font-weight: 700 !important;
+    font-size: 12px !important;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    border: 1px solid #dde1e6 !important;
+    border-bottom: 2px solid hsl(8, 77%, 56%) !important;
+    padding: 10px 14px !important;
+}
+
+/* Body cells -- .pvtRowLabel/tbody th get the same plain look as a
+   regular td (not the bold header treatment above), since they're data,
+   not column titles, despite being <th> elements structurally. */
+#pivot-container.oh-report-table-v2 .pvtTable td,
+#pivot-container.oh-report-table-v2 .pvtTable tbody tr th,
+#pivot-container.oh-report-table-v2 .pvtRowLabel {
+    background-color: #ffffff !important;
+    color: #333333;
+    font-weight: 400 !important;
+    font-size: 14px !important;
+    text-transform: none;
+    letter-spacing: normal;
+    text-align: left;
+    padding: 10px 14px !important;
+    border: 1px solid #f0f1f3 !important;
+}
+
+#pivot-container.oh-report-table-v2 .pvtTable tbody tr:nth-child(even) td,
+#pivot-container.oh-report-table-v2 .pvtTable tbody tr:nth-child(even) th {
+    background-color: #fafbfc !important;
+}
+
+#pivot-container.oh-report-table-v2 .pvtTable tbody tr:hover td,
+#pivot-container.oh-report-table-v2 .pvtTable tbody tr:hover th {
+    background-color: rgba(229, 79, 56, 0.05) !important;
 }

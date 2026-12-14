@@ -8,6 +8,7 @@ from horilla_api.api_views.leave.views import *
 
 urlpatterns = [
     path("available-leave/", EmployeeAvailableLeaveGetAPIView.as_view()),
+    path("forecast/", EmployeeLeaveForecastAPIView.as_view()),
     path("user-request/", EmployeeLeaveRequestGetCreateAPIView.as_view()),
     path("user-request/<int:pk>/", EmployeeLeaveRequestUpdateDeleteAPIView.as_view()),
     path("leave-type/", LeaveTypeGetCreateAPIView.as_view()),
@@ -28,6 +29,14 @@ urlpatterns = [
     path("approve/<int:pk>/", LeaveRequestApproveAPIView.as_view()),
     path("reject/<int:pk>/", LeaveRequestRejectAPIView.as_view()),
     path("cancel/<int:pk>/", LeaveRequestCancelAPIView.as_view()),
+    path(
+        "cancellation-approve/<int:pk>/",
+        LeaveCancellationDecisionAPIView.as_view(),
+    ),
+    path(
+        "cancellation-reject/<int:pk>/",
+        LeaveCancellationRejectAPIView.as_view(),
+    ),
     path("allocation-approve/<int:pk>/", LeaveAllocationApproveAPIView.as_view()),
     path("allocation-reject/<int:pk>/", LeaveAllocationRequestRejectAPIView.as_view()),
     path("request-bulk-action/", LeaveRequestBulkApproveDeleteAPIview.as_view()),

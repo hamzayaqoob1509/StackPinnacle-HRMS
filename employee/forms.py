@@ -22,11 +22,13 @@ class YourForm(forms.Form):
 """
 
 import logging
+import os
 import re
 from datetime import date, datetime
 from typing import Any
 
 from django import forms
+from django.apps import apps
 from django.db.models import Q
 from django.forms import DateInput, TextInput
 from django.template.loader import render_to_string
@@ -55,6 +57,19 @@ from horilla_widgets.widgets.horilla_multi_select_field import HorillaMultiSelec
 from horilla_widgets.widgets.select_widgets import HorillaMultiSelectWidget
 
 logger = logging.getLogger(__name__)
+
+# Uploads with these extensions are refused (executable / active content).
+BLOCKED_UPLOAD_EXTENSIONS = {
+    ".html",
+    ".htm",
+    ".js",
+    ".svg",
+    ".xml",
+    ".php",
+    ".py",
+    ".sh",
+    ".exe",
+}
 
 
 class ModelForm(forms.ModelForm):
@@ -128,6 +143,8 @@ class ModelForm(forms.ModelForm):
                         "placeholder": _(field.label.title()) if field.label else "",
                     }
                 )
+                if isinstance(widget, forms.NumberInput):
+                    widget.attrs.setdefault("min", 0)
 
             # Select fields
             elif isinstance(widget, forms.Select):
@@ -225,6 +242,31 @@ class EmployeeForm(ModelForm):
             "dob": TextInput(attrs={"type": "date", "id": "dob"}),
         }
 
+    PLACED_FIELDS = frozenset(
+        {
+            "address",
+            "badge_id",
+            "children",
+            "city",
+            "country",
+            "dob",
+            "email",
+            "emergency_contact",
+            "emergency_contact_name",
+            "emergency_contact_relation",
+            "employee_first_name",
+            "employee_last_name",
+            "employee_profile",
+            "experience",
+            "gender",
+            "marital_status",
+            "phone",
+            "qualification",
+            "state",
+            "zip",
+        }
+    )
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["email"].widget.attrs["autocomplete"] = "email"
@@ -246,9 +288,18 @@ class EmployeeForm(ModelForm):
         context = {"form": self}
         return render_to_string("employee/create_form/personal_info_as_p.html", context)
 
+    def custom_fields(self):
+        """
+        Fields the add and edit templates don't place by hand, such as dynamic
+        fields; employee/create_form/custom_fields.html shows them.
+        """
+        return [self[name] for name in self.fields if name not in self.PLACED_FIELDS]
+
     def clean(self):
         super().clean()
-        email = self.cleaned_data["email"]
+        email = self.cleaned_data.get("email")
+        if not email:
+            return
         query = Employee.objects.entire().filter(email=email)
         if self.instance and self.instance.id:
             query = query.exclude(id=self.instance.id)
@@ -382,6 +433,11 @@ class EmployeeWorkInformationForm(ModelForm):
             self.fields[field].widget.attrs["placeholder"] = self.fields[field].label
             if disable:
                 self.fields[field].disabled = True
+        # Pay is kept on the contract. A disabled field ignores what is posted and
+        # keeps the stored value, so saving this form never changes the old copy.
+        for name in ("basic_salary", "salary_hour"):
+            if name in self.fields:
+                self.fields[name].disabled = True
         field_names = {
             "Department": "department",
             "Job Position": "job_position",
@@ -583,7 +639,7 @@ excel_columns = [
     ("zip", _("Zip Code")),
     ("marital_status", _("Marital Status")),
     ("children", _("Children")),
-    ("is_active", _("Is active")),
+    ("is_active", _("Active")),
     ("emergency_contact", _("Emergency Contact")),
     ("emergency_contact_name", _("Emergency Contact Name")),
     ("emergency_contact_relation", _("Emergency Contact Relation")),
@@ -649,6 +705,17 @@ class EmployeeExportExcelForm(forms.Form):
         ],
     )
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The additional fields are an admin's to add and remove, so they are read when the form is
+        # built, not when the module is imported.
+        extra = []
+        if apps.is_installed("additional_info"):
+            from additional_info.integration import export_fields
+
+            extra = [(column, field.label) for column, field in export_fields().items()]
+        self.fields["selected_fields"].choices = list(excel_columns) + extra
+
 
 class BulkUpdateFieldForm(forms.Form):
     update_fields = forms.MultipleChoiceField(
@@ -685,6 +752,20 @@ class EmployeeNoteForm(ModelForm):
         super().__init__(*args, **kwargs)
         self.fields["note_files"] = MultipleFileField(label="files")
         self.fields["note_files"].required = False
+
+    def clean_note_files(self):
+        """
+        Reject executable / active-content uploads, matching the check the
+        add-more-files route applies to the same NoteFiles storage.
+        """
+        for uploaded in self.files.getlist("note_files"):
+            ext = os.path.splitext(uploaded.name)[1].lower()
+            if ext in BLOCKED_UPLOAD_EXTENSIONS:
+                raise forms.ValidationError(
+                    _("File type %(ext)s is not allowed for security reasons.")
+                    % {"ext": ext}
+                )
+        return self.cleaned_data.get("note_files")
 
     def save(self, commit: bool = ...) -> Any:
         attachement = []
@@ -771,27 +852,54 @@ class PolicyForm(ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["attachment"] = MultipleFileField(
-            label="Attachements", required=False
+            label="Attachments", required=False
         )
-        # Re-insert at the end so it renders after the attachment field.
-        self.fields["is_visible_to_all"] = self.fields.pop("is_visible_to_all")
+
+        self.order_fields(
+            [
+                "title",
+                "body",
+                "attachment",
+                "is_visible_to_all",
+                "employees",
+                "department",
+                "job_position",
+                "company_id",
+            ]
+        )
+
+    def clean(self):
+        cleaned_data = super().clean()
+        if not cleaned_data.get("is_visible_to_all"):
+            employees = cleaned_data.get("employees")
+            department = cleaned_data.get("department")
+            job_position = cleaned_data.get("job_position")
+            if not employees and not department and not job_position:
+                message = _(
+                    "Select at least one of Employees, Department or Job "
+                    "Position when Publish to all is disabled."
+                )
+                self.add_error("employees", message)
+                self.add_error("department", message)
+                self.add_error("job_position", message)
+        return cleaned_data
 
     def save(self, *args, commit=True, **kwargs):
-        attachemnt = []
+        attachment = []
         multiple_attachment_ids = []
-        attachemnts = None
+        attachments = None
         if self.files.getlist("attachment"):
-            attachemnts = self.files.getlist("attachment")
+            attachments = self.files.getlist("attachment")
             multiple_attachment_ids = []
-            for attachemnt in attachemnts:
+            for attachment in attachments:
                 file_instance = PolicyMultipleFile()
-                file_instance.attachment = attachemnt
+                file_instance.attachment = attachment
                 file_instance.save()
                 multiple_attachment_ids.append(file_instance.pk)
         instance = super().save(commit)
         if commit:
             instance.attachments.add(*multiple_attachment_ids)
-        return instance, attachemnts
+        return instance, attachments
 
 
 class BonusPointAddForm(ModelForm):
@@ -801,6 +909,10 @@ class BonusPointAddForm(ModelForm):
         widgets = {
             "reason": forms.TextInput(attrs={"required": "required"}),
         }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["points"].widget.attrs.pop("min", None)
 
 
 class BonusPointRedeemForm(ModelForm):
@@ -873,6 +985,11 @@ class DisciplinaryActionForm(ModelForm):
                 self.add_error("employee_id", _("This field is required."))
             cleaned_data["employee_id"] = employee_data
 
+        if cleaned_data.get("unit_in") == "hours" and not (
+            cleaned_data.get("hours") or ""
+        ).strip("0:"):
+            self.add_error("hours", _("This field is required."))
+
         return cleaned_data
 
     def as_p(self):
@@ -892,15 +1009,6 @@ class ActiontypeForm(ModelForm):
         model = Actiontype
         fields = "__all__"
         exclude = ["is_active"]
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        self.fields["action_type"].widget.attrs.update(
-            {
-                "onchange": "actionChange($(this))",
-            }
-        )
 
 
 class EmployeeTagForm(ModelForm):

@@ -20,6 +20,9 @@ class ResignationTabView(ResignationListView):
     List view of resignation Tab in profile
     """
 
+    show_saved_filters = False
+    row_status_indications = []
+
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.action_method = None
@@ -29,6 +32,7 @@ class ResignationTabView(ResignationListView):
         self.search_url = reverse("individual-resignation-tab-list", kwargs={"pk": pk})
 
     template_name = "cbv/resignation/resignation_tab.html"
+    option_method = "tab_option_column"
 
     @method_decorator(login_required, name="dispatch")
     @method_decorator(

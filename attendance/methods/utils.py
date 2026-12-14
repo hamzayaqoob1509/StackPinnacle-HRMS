@@ -5,6 +5,7 @@ This module is used write custom methods
 """
 
 import calendar
+import re
 from datetime import date, datetime, time, timedelta
 
 import pandas as pd
@@ -166,21 +167,15 @@ def get_diff_dict(first_dict, other_dict, model=None):
 
 def get_client_ip(request):
     """
-    The caller's IP, honoring only as many proxy hops as this deployment has
-    declared trustworthy (AXES_PROXY_COUNT) -- the same setting django-axes
-    itself uses for lockouts. Trusting X-Forwarded-For unconditionally lets
-    any client claim to be calling from an allowed office network, since
-    that header is attacker-supplied unless a trusted reverse proxy is
-    known to overwrite rather than append to it.
+    The caller's IP, the same address django-axes uses for lockouts
+    (horilla.client_ip): X-Forwarded-For counts only when the connection comes
+    from a trusted reverse proxy (HORILLA_TRUSTED_PROXIES). Trusting the
+    header unconditionally lets any client claim to be calling from an
+    allowed office network, since it is attacker-supplied.
     """
-    from ipware import get_client_ip as _get_client_ip
+    from horilla.client_ip import client_ip
 
-    ip, _is_routable = _get_client_ip(
-        request,
-        proxy_count=settings.AXES_IPWARE_PROXY_COUNT,
-        request_header_order=settings.AXES_IPWARE_META_PRECEDENCE_ORDER,
-    )
-    return ip or request.META.get("REMOTE_ADDR")
+    return client_ip(request)
 
 
 def geofence_denial_web(request, company):
@@ -204,8 +199,13 @@ def geofence_denial_web(request, company):
     from geofencing.models import GeoFencing
 
     if company is None:
+        # "All companies" is selected, so the clock-in/out view has no company of its own. The
+        # punch still belongs to the employee, whose own company decides which fence applies.
+        employee = getattr(request.user, "employee_get", None)
+        company = employee.get_company() if employee else None
+    if company is None:
         return None
-    fence = GeoFencing.objects.filter(company_id=company).first()
+    fence = GeoFencing.for_company(company)
     if fence is None or not fence.start:
         return None
 
@@ -221,6 +221,199 @@ def geofence_denial_web(request, company):
     if distance > fence.radius_in_meters:
         return _("Check-In Restricted: You are outside the permitted work location.")
     return None
+
+
+# a browser punch carries a plain decimal position and the accuracy the device reported, nothing else
+_COORDINATE = re.compile(r"^-?\d{1,3}(?:\.\d{1,15})?$")
+_ACCURACY = re.compile(r"^\d{1,6}(?:\.\d{1,6})?$")
+_GEO_ERRORS = ("denied", "insecure", "unavailable", "timeout")
+
+
+def punch_position(request):
+    """
+    The position a browser punch was sent with, as ``(latitude, longitude, problem)``. Only the POST body is read
+    (a link or a query string cannot carry one), and a position that is malformed, impossible, exactly 0,0 or
+    reported less accurately than ``HORILLA_PUNCH_MAX_ACCURACY_M`` (1000 by default) is dropped, so it counts as
+    no position and the punch is refused if a location rule applies. ``problem`` says why there is none.
+    """
+    data = request.POST
+    latitude, longitude, accuracy = (
+        data.get(name) for name in ("latitude", "longitude", "accuracy")
+    )
+    if not latitude and not longitude:
+        reported = data.get("geo_error")
+        return None, None, reported if reported in _GEO_ERRORS else None
+    try:
+        if not (
+            _COORDINATE.match(latitude or "") and _COORDINATE.match(longitude or "")
+        ):
+            raise ValueError
+        lat, lon = float(latitude), float(longitude)
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180) or (lat == 0 and lon == 0):
+            raise ValueError
+    except ValueError:
+        return None, None, "invalid"
+    limit = getattr(settings, "HORILLA_PUNCH_MAX_ACCURACY_M", 1000)
+    if not _ACCURACY.match(accuracy or "") or float(accuracy) > limit:
+        return None, None, "inaccurate"
+    return latitude, longitude, None
+
+
+def punch_denial_web(request, company, action="Check-In"):
+    """
+    The message to show an employee whose browser punch is refused, or None when it may go ahead.
+
+    ``company`` is the one selected in the session (None for "all companies"): the IP rule is that company's
+    own, while the fence and the treatment follow the employee's company when none is selected. What is
+    checked, and how the checks are combined, is decided in ``punch_restrictions``.
+    """
+    from attendance.methods.punch_restrictions import (
+        NEITHER,
+        NETWORK,
+        OUTSIDE,
+        UNVERIFIED,
+        WEB,
+        evaluate_punch,
+    )
+
+    employee = getattr(request.user, "employee_get", None)
+    fence_company = company
+    if fence_company is None and employee is not None:
+        fence_company = employee.get_company()
+    latitude, longitude, position_problem = punch_position(request)
+    decision = evaluate_punch(
+        employee,
+        fence_company=fence_company,
+        ip_company=company,
+        latitude=latitude,
+        longitude=longitude,
+        ip=lambda: get_client_ip(request),
+        channel=WEB,
+        clock_out=action == "Check-Out",
+    )
+    if decision.allowed:
+        return None
+    check_out = action == "Check-Out"
+    prefix = _("Check-Out Restricted:") if check_out else _("Check-In Restricted:")
+    failed = decision.failed or (decision.reason,)
+
+    def cause(reason):
+        """What went wrong for one check, as exactly as is known."""
+        if reason == NETWORK:
+            text = str(
+                _("Your current network is not authorized (the server sees %(ip)s).")
+            ) % {"ip": get_client_ip(request)}
+            allowed = _allowed_networks_text(
+                employee, company, fence_company, check_out
+            )
+            return f"{text} {allowed}" if allowed else text
+        if reason == OUTSIDE:
+            return str(_("You are outside the permitted work location."))
+        if reason == UNVERIFIED:
+            return str(_location_unverified_text(position_problem))
+        return ""
+
+    if decision.reason == NEITHER:
+        details = " ".join(
+            text for text in (cause(why) for why in failed if why != OUTSIDE) if text
+        )
+        return (
+            f"{prefix} {_('You are not at a permitted work location or on an authorized network.')}"
+            + (f" {details}" if details else "")
+        )
+    causes = " ".join(
+        text for text in (cause(why) for why in dict.fromkeys(failed)) if text
+    )
+    if not causes:
+        causes = cause(OUTSIDE)
+    note = ""
+    if len(set(failed)) > 1:
+        note = " " + str(_("Your Treatment Needs Every Active Restriction To Be Met."))
+    return f"{prefix} {causes}{note}"
+
+
+def punch_info(request):
+    """
+    What the header's info icon has to say about the signed-in person, or ``{}`` when nothing applies to them:
+    ``network`` (an active IP restriction applies and their treatment looks at it) with the address the server
+    sees and whether it is allowed, and ``location`` (an active place applies and their treatment looks at it).
+    """
+    from attendance.methods.punch_restrictions import (
+        PunchTreatment,
+        in_ip_restriction,
+        ip_on_networks,
+        location_sites,
+        network_entries,
+        resolve_treatment,
+    )
+    from base.methods import get_session_company
+
+    employee = getattr(request.user, "employee_get", None)
+    if employee is None:
+        return {}
+    company = get_session_company(request)
+    fence_company = company or employee.get_company()
+    try:
+        mode = resolve_treatment(employee, fence_company).mode
+        info = {
+            "network": False,
+            "location": False,
+            "treatment": str(dict(PunchTreatment.MODE_CHOICES).get(mode, "")),
+        }
+        if in_ip_restriction(employee, company, fence_company):
+            ip = get_client_ip(request) or ""
+            entries, _restricted = network_entries(employee, company, fence_company)
+            info.update(network=True, ip=ip, on_network=ip_on_networks(ip, entries))
+        if mode in (
+            PunchTreatment.ALL,
+            PunchTreatment.ANY,
+            PunchTreatment.LOCATION_ONLY,
+        ) and location_sites(employee, fence_company):
+            info["location"] = True
+    except Exception:  # an icon is never worth a broken header
+        return {}
+    return info
+
+
+def _allowed_networks_text(employee, ip_company, company, clock_out):
+    """The addresses and ranges the employee may punch from, written for the refusal message (or empty)."""
+    from attendance.methods.punch_restrictions import network_entries
+
+    try:
+        entries, _restricted = network_entries(employee, ip_company, company, clock_out)
+    except Exception:  # the message is still worth showing without the list
+        return ""
+    return (
+        str(_("Allowed networks: %(list)s.")) % {"list": ", ".join(entries)}
+        if entries
+        else ""
+    )
+
+
+def _location_unverified_text(reason):
+    """Why the browser gave no location, from what the page reported (``geo_error``)."""
+    return {
+        "denied": _(
+            "Your browser is blocking location access for this site. Click the lock icon beside the address, "
+            "allow Location, then try again."
+        ),
+        "insecure": _(
+            "Your browser only shares its location on a secure (HTTPS) page. Open this site over HTTPS, then try again."
+        ),
+        "unavailable": _(
+            "Your device could not find its location. Turn on location services, then try again."
+        ),
+        "timeout": _("Finding your location took too long. Try again."),
+        "invalid": _(
+            "The location sent with this punch was not valid. Reload the page and try again."
+        ),
+        "inaccurate": _(
+            "Your device could not pinpoint your location closely enough. Turn on precise location or "
+            "move to a better signal, then try again."
+        ),
+    }.get(reason) or _(
+        "Could not verify your location. Please allow location access and try again."
+    )
 
 
 def employee_exists(request):
@@ -256,6 +449,74 @@ def shift_schedule_today(day, shift):
         start_time_sec = strtime_seconds(schedule_today.start_time.strftime("%H:%M"))
         end_time_sec = strtime_seconds(schedule_today.end_time.strftime("%H:%M"))
     return (minimum_hour, start_time_sec, end_time_sec)
+
+
+def resolved_schedule(resolved):
+    """
+    This function turns a resolved roster day into its schedule.
+
+    Parameters:
+        resolved: a ResolvedDay.
+
+    Returns:
+        tuple of (minimum hour as "HH:MM", start time seconds, end time seconds).
+        A day without a schedule gives ("00:00", 0, 0).
+    """
+    if not resolved.is_working:
+        return ("00:00", 0, 0)
+    start = strtime_seconds(resolved.start.strftime("%H:%M")) if resolved.start else 0
+    end = strtime_seconds(resolved.end.strftime("%H:%M")) if resolved.end else 0
+    return (resolved.min_hours, start, end)
+
+
+def clock_in_day(employee, work_info, date_today, now):
+    """
+    This function finds the attendance day a clock-in belongs to.
+
+    Parameters:
+        employee: the Employee clocking in.
+        work_info: the employee's work information.
+        date_today: the date of the punch.
+        now: the time of the punch as "HH:MM".
+
+    Returns:
+        dict with attendance_date, day (the EmployeeShiftDay), shift, minimum_hour,
+        start_time_sec and end_time_sec.
+    """
+    from attendance.models import Attendance
+    from base.models import EmployeeShiftDay, Roster
+
+    punch_time = datetime.strptime(now, "%H:%M").time()
+    yesterday = date_today - timedelta(days=1)
+    yesterday_open = (
+        punch_time < time(12, 0)
+        and Attendance.objects.filter(
+            employee_id=employee,
+            attendance_date=yesterday,
+            attendance_clock_out__isnull=True,
+        ).exists()
+    )
+    attendance_date, resolved = Roster.shift_day_for_punch(
+        employee, datetime.combine(date_today, punch_time), yesterday_open
+    )
+    minimum_hour, start_time_sec, end_time_sec = resolved_schedule(resolved)
+    return {
+        "attendance_date": attendance_date,
+        "day": EmployeeShiftDay.objects.get(day=attendance_date.strftime("%A").lower()),
+        "shift": resolved.shift or work_info.shift_id,
+        "minimum_hour": minimum_hour,
+        "start_time_sec": start_time_sec,
+        "end_time_sec": end_time_sec,
+    }
+
+
+def real_overtime_seconds(worked, minimum_hour, overtime_second):
+    """The stored overtime, held to what was really worked beyond the minimum hours."""
+    stored = overtime_second or 0
+    if not stored:
+        return 0
+    minimum = strtime_seconds(minimum_hour) if minimum_hour else 0
+    return min(stored, max(0, (worked or 0) - minimum))
 
 
 def overtime_calculation(attendance):
@@ -456,63 +717,33 @@ def pending_hour_data(labels, records):
 
 
 def attendance_day_checking(attendance_date, minimum_hour, employee=None):
-    # Convert the string to a datetime object
-    attendance_datetime = datetime.strptime(attendance_date, "%Y-%m-%d")
+    """
+    This function zeroes the minimum hour on a day that is not a working day.
 
-    # Extract name of the day
-    attendance_day = attendance_datetime.strftime("%A")
+    Parameters:
+        attendance_date: the date as "YYYY-MM-DD".
+        minimum_hour: the minimum hour as "HH:MM".
+        employee: the Employee whose roster decides. Without one, only holidays that
+            apply to everyone and company leave count.
 
-    # Taking all holidays into a list
-    leaves = []
-    holidays = Holidays.objects.all()
+    Returns:
+        "00:00" on a non-working day, otherwise the minimum hour given.
+    """
+    from base.methods import is_company_leave
+    from base.models import Roster
+
+    day = datetime.strptime(attendance_date, "%Y-%m-%d").date()
     if employee is not None:
-        holidays = holidays.filter(Q(is_specific=False) | Q(employees=employee))
-    else:
-        holidays = holidays.filter(is_specific=False)
-    for holi in holidays:
-        start_date = holi.start_date
-        end_date = holi.end_date
-
-        # Convert start_date and end_date to datetime objects
-        start_date = datetime.strptime(str(start_date), "%Y-%m-%d")
-        end_date = datetime.strptime(str(end_date), "%Y-%m-%d")
-
-        # Add dates in between start date and end date including both
-        current_date = start_date
-        while current_date <= end_date:
-            leaves.append(current_date.strftime("%Y-%m-%d"))
-            current_date += timedelta(days=1)
-
-    # Checking attendance date is in holiday list, if found making the minimum hour to 00:00
-    for leave in leaves:
-        if str(leave) == str(attendance_date):
-            minimum_hour = "00:00"
-            break
-
-    # Making a dictonary contains week day value and leave day pairs
-    company_leaves = {}
-    company_leave = CompanyLeaves.objects.all()
-    for com_leave in company_leave:
-        a = dict(WEEK_DAYS).get(com_leave.based_on_week_day)
-        b = com_leave.based_on_week
-        company_leaves[b] = a
-
-    # Checking the attendance date is in which week
-    week_in_month = str(((attendance_datetime.day - 1) // 7 + 1) - 1)
-
-    # Checking the attendance date is in the company leave or not
-    for pairs in company_leaves.items():
-        # For all weeks based_on_week is None
-        if str(pairs[0]) == "None":
-            if str(pairs[1]) == str(attendance_day):
-                minimum_hour = "00:00"
-                break
-        # Checking with based_on_week and attendance_date week
-        if str(pairs[0]) == week_in_month:
-            if str(pairs[1]) == str(attendance_day):
-                minimum_hour = "00:00"
-                break
-    return minimum_hour
+        return minimum_hour if Roster.day_info(employee, day).is_working else "00:00"
+    holiday = (
+        Holidays.objects.filter(is_specific=False)
+        .filter(
+            Q(start_date__lte=day, end_date__gte=day)
+            | Q(recurring=True, start_date__month=day.month, start_date__day=day.day)
+        )
+        .exists()
+    )
+    return "00:00" if holiday or is_company_leave(day) else minimum_hour
 
 
 def paginator_qry(qryset, page_number):
@@ -536,8 +767,11 @@ def monthly_leave_days(month, year):
         based_on_week = company_leave.based_on_week
         based_on_week_day = company_leave.based_on_week_day
         if based_on_week != None:
-            calendar.setfirstweekday(6)
-            month_calendar = calendar.monthcalendar(year, month)
+            month_calendar = calendar.Calendar(firstweekday=6).monthdayscalendar(
+                year, month
+            )
+            if int(based_on_week) >= len(month_calendar):
+                continue
             weeks = month_calendar[int(based_on_week)]
             weekdays_in_weeks = [day for day in weeks if day != 0]
             for day in weekdays_in_weeks:
@@ -550,16 +784,13 @@ def monthly_leave_days(month, year):
                 ):
                     leave_dates.append(date_name)
         else:
-            calendar.setfirstweekday(0)
-            month_calendar = calendar.monthcalendar(year, month)
-            for week in month_calendar:
-                if week[int(based_on_week_day)] != 0:
-                    date_name = datetime.strptime(
-                        f"{year}-{month:02}-{week[int(based_on_week_day)]:02}",
-                        "%Y-%m-%d",
-                    ).date()
-                    if date_name not in leave_dates:
-                        leave_dates.append(date_name)
+            for day in range(1, calendar.monthrange(year, month)[1] + 1):
+                date_name = datetime(year, month, day).date()
+                if (
+                    date_name.weekday() == int(based_on_week_day)
+                    and date_name not in leave_dates
+                ):
+                    leave_dates.append(date_name)
     return leave_dates
 
 

@@ -2,6 +2,7 @@
 This page handles the cbv methods for document request page
 """
 
+import json
 import os
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
@@ -16,9 +17,11 @@ from django.utils.html import format_html
 from django.utils.translation import gettext_lazy as _
 from django.utils.translation import gettext_noop
 
+from base.cbv.work_shift_tab import ProfileTabShellView
 from base.methods import (
     choosesubordinates,
     get_key_instances,
+    humanize_filter_tags,
     is_reportingmanager,
     paginator_qry,
 )
@@ -26,12 +29,14 @@ from employee.filters import DocumentPipelineFilter, DocumentRequestFilter
 from employee.models import Employee
 from horilla.decorators import manager_can_enter
 from horilla.http.response import HorillaRedirect
+from horilla.methods import handle_no_permission
 from horilla_documents.forms import DocumentForm
 from horilla_documents.forms import DocumentRejectCbvForm as RejectForm
 from horilla_documents.forms import DocumentRequestForm, DocumentUpdateForm
 from horilla_documents.models import Document, DocumentRequest
 from horilla_views import models as horilla_views_models
 from horilla_views.cbv_methods import (
+    EmployeeScopeMixin,
     hx_request_required,
     login_required,
     saved_filter_path_query,
@@ -93,10 +98,13 @@ def htmx_refresh_document_request_container(request) -> Optional[HttpResponse]:
 @method_decorator(
     manager_can_enter("horilla_documents.add_documentrequest"), name="dispatch"
 )
-class DocumentRequestCreateForm(HorillaFormView):
+class DocumentRequestCreateForm(EmployeeScopeMixin, HorillaFormView):
     """
     form view for create and update document request
     """
+
+    scope_perm = "horilla_documents.add_documentrequest"
+    scope_include_self = False
 
     form_class = DocumentRequestForm
     model = DocumentRequest
@@ -149,10 +157,13 @@ class DocumentRequestCreateForm(HorillaFormView):
 
 
 @method_decorator(login_required, name="dispatch")
-class DocumentCreateForm(HorillaFormView):
+class DocumentCreateForm(EmployeeScopeMixin, HorillaFormView):
     """
     form view for upload document
     """
+
+    scope_perm = "horilla_documents.add_document"
+    scope_include_self = True
 
     form_class = DocumentForm
     model = Document
@@ -219,8 +230,53 @@ class DocumentRejectCbvForm(HorillaFormView):
         return super().form_valid(form)
 
 
+class DocumentAccessMixin:
+    """
+    Restrict a document form view to people who may change the document.
+
+    The caller must be the document owner, the owner's reporting manager, or
+    hold ``change_perm``. Fields named in ``locked_fields`` are read-only, so a
+    submitted value cannot change them. Put it first in the bases, before
+    ``HorillaFormView``; ``login_required`` applied to ``dispatch`` still runs
+    before it.
+    """
+
+    change_perm = None
+    locked_fields = ()
+
+    def dispatch(self, request, *args, **kwargs):
+        """
+        Refuse the request unless the caller may change the document.
+
+        Parameters:
+        request (HttpRequest): The HTTP request object.
+
+        Returns: the view response, or a permission-denied response.
+        """
+        from employee.views import can_access_document
+
+        document = Document.objects.filter(pk=kwargs.get("pk")).first()
+        if document is not None and not can_access_document(
+            request, document, self.change_perm
+        ):
+            return handle_no_permission(request)
+        return super().dispatch(request, *args, **kwargs)
+
+    def init_form(self, *args, **kwargs):
+        """
+        Build the form with the locked fields read-only.
+
+        Returns: the initialized form.
+        """
+        form = super().init_form(*args, **kwargs)
+        for name in self.locked_fields:
+            form.fields[name].disabled = True
+            form.fields[name].required = False
+        return form
+
+
 @method_decorator(login_required, name="dispatch")
-class DocumentUploadForm(HorillaFormView):
+class DocumentUploadForm(DocumentAccessMixin, HorillaFormView):
     """
     form view for upload documents on document request and employee individual view
     """
@@ -228,6 +284,15 @@ class DocumentUploadForm(HorillaFormView):
     model = Document
     form_class = DocumentUpdateForm
     template_name = "cbv/documents/inherit_form.html"
+    change_perm = "horilla_documents.change_document"
+    locked_fields = (
+        "title",
+        "employee_id",
+        "document_request_id",
+        "status",
+        "reject_reason",
+        "is_digital_asset",
+    )
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -406,7 +471,12 @@ class DocumentRequestPipelineView(Pipeline):
         data_dict = get_key_instances(self.model, data_dict)
         for key in ("filter_applied", "nav_url", "referrer", "grouper", "page"):
             data_dict.pop(key, None)
+        # generic/filter_tags.html needs the label/extra maps next to filter_dict
+        data_dict, tag_labels, tag_extras = humanize_filter_tags(data_dict)
         context["filter_dict"] = data_dict
+        context["filter_tag_labels"] = tag_labels
+        context["filter_tag_extras"] = tag_extras
+        context["keys_to_remove"] = []
 
         context["saved_filters"] = self.request.GET
         context["stored_filters"] = horilla_views_models.SavedFilter.objects.filter(
@@ -426,10 +496,36 @@ class DocumentRequestPipelineView(Pipeline):
         context["search_url"] = context["groups_search_url"]
         context["pd"] = context["groups_preserved_query"]
 
+        all_ids = []
         for group in context["groups"]:
-            group.filtered_document_count = DocumentRequestFilter(
-                self.request.GET, queryset=group.document_set.all()
-            ).qs.count()
+            group_ids = list(
+                DocumentRequestFilter(
+                    self.request.GET, queryset=group.document_set.all()
+                ).qs.values_list("pk", flat=True)
+            )
+            group.filtered_document_count = len(group_ids)
+            # Every matching document of the group (all its pages), for the
+            # select-all checkbox in the group's header.
+            group.select_ids = json.dumps(group_ids)
+            all_ids.extend(group_ids)
+            # Pages of rows the group will show (DocumentListView.records_per_page),
+            # so its pager can sit in the group header before the group is opened.
+            group.doc_pages = max(
+                -(-group.filtered_document_count // DocumentListView.records_per_page),
+                1,
+            )
+
+        # Every document the header "Select All" checkbox must pick, including
+        # those of groups that are collapsed (their rows are not in the page yet).
+        context["select_all_ids"] = json.dumps(all_ids)
+        context["select_total_count"] = len(all_ids)
+
+        context["bulk_select_option"] = True
+        # "Select (N)" picks every document of every group on the page (see
+        # select_all_ids), not the group rows the pipeline paginates.
+        context["hide_select"] = True
+        context["group_select"] = True
+        context["selected_instances_key_id"] = "selectedInstances"
         return context
 
 
@@ -453,6 +549,30 @@ class DocumentListView(HorillaListView):
     default_columns = columns
 
     action_method = "document_actions"
+
+    # Each group on the Document Requests pipeline is its own list, loaded when
+    # the group is opened; showing every row of every group made each one heavy
+    # (hundreds of KB, ~1s of page scripts). Ten per page, paged inside the
+    # group like the group-by lists. DocumentIndividualTabList restores the
+    # normal page size.
+    records_per_page = 10
+
+    # One instance of this view loads per expanded document-type group on the
+    # Document Requests pipeline page (employee/templates/cbv/documents/pipeline.html),
+    # which renders ONE header shared by all of them -- see that template's
+    # comment. Row checkboxes and the per-group "Select (N)" toolbar
+    # (generic/quick_actions.html, unaffected by show_header) still work
+    # normally; only the repeated column-label row is suppressed.
+    # DocumentIndividualTabList below (the standalone Documents profile tab)
+    # restores it, since it's a normal one-off list, not one of several
+    # sharing a header.
+    show_header = False
+    header_attrs = {
+        "document_title_display": 'style="width:280px !important;"',
+        "document_status_display": 'style="width:140px !important;"',
+        "issue_date": 'style="width:140px !important;"',
+        "action": 'style="width:160px !important;"',
+    }
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -481,6 +601,10 @@ class DocumentIndividualTabList(DocumentListView):
     List view for the Documents tab in employee individual & profile view
     """
 
+    records_per_page = 0
+
+    show_saved_filters = False
+
     columns = [
         (_("Document"), "title"),
         (_("Status"), "document_status_display"),
@@ -492,6 +616,12 @@ class DocumentIndividualTabList(DocumentListView):
         (_("Document"), "title"),
         (_("Date"), "issue_date"),
     ]
+
+    # A normal standalone list (the profile's own Documents tab), not one of
+    # several sharing a header -- restore what the parent class turns off for
+    # its own embedded-in-a-pipeline-accordion use (see the comment there).
+    show_header = True
+    header_attrs = {}
 
     row_attrs = """
                 id="document{id}"
@@ -512,3 +642,38 @@ class DocumentIndividualTabList(DocumentListView):
             pk = self.kwargs.get("pk")
             queryset = self.model.objects.filter(employee_id=pk)
         return HorillaListView.get_queryset(self, queryset, filtered, *args, **kwargs)
+
+
+@method_decorator(login_required, name="dispatch")
+@method_decorator(hx_request_required, name="dispatch")
+class DocumentIndividualTabShell(ProfileTabShellView):
+    """
+    Shell for the Documents profile tab: loads the nav (with the Create
+    button) and, through it, the employee's documents list.
+    """
+
+    shell_target_id = "document-shell"
+    nav_url_name = "employee-document-tab-nav"
+
+
+@method_decorator(login_required, name="dispatch")
+class DocumentIndividualNav(HorillaNavView):
+    """
+    Minimal nav (Create button only) for the Documents profile tab.
+    """
+
+    template_name = "generic/inline_nav.html"
+    nav_title = _("Documents")
+    hide_search = True
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        pk = self.request.resolver_match.kwargs.get("pk")
+        self.search_url = reverse("employee-document-tab-list", kwargs={"pk": pk})
+        self.search_swap_target = "#document-shell"
+        self.create_attrs = f"""
+            hx-get="{reverse('document-create', kwargs={'emp_id': pk})}"
+            hx-target="#genericModalBody"
+            data-toggle="oh-modal-toggle"
+            data-target="#genericModal"
+        """

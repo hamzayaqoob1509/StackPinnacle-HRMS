@@ -3,7 +3,6 @@ from datetime import date, datetime, timedelta, timezone
 
 from django import template
 from django.conf import settings
-from django.core.exceptions import ObjectDoesNotExist
 from django.core.mail import EmailMessage
 from django.db.models import Case, CharField, F, Value, When
 from django.http import QueryDict
@@ -16,12 +15,14 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from attendance.methods.utils import clock_in_day
 from attendance.models import (
     Attendance,
     AttendanceActivity,
     AttendanceOverTime,
     EmployeeShiftDay,
 )
+from attendance.templatetags.attendancefilters import is_clocked_in
 from attendance.views.clock_in_out import *
 from attendance.views.clock_in_out import clock_out
 from attendance.views.dashboard import (
@@ -61,51 +62,56 @@ from ...api_serializers.attendance.serializers import (
 logger = logging.getLogger(__name__)
 
 
-def geofence_denial(request):
+def geofence_denial(request, clock_out=False):
     """
-    Return a denial ``Response`` when the caller's company enforces a geo-fence
-    and the caller is not inside it, or ``None`` when the punch may proceed.
+    Return a denial ``Response`` when the caller's company restricts where punches may come from and the
+    caller does not meet it, or ``None`` when the punch may proceed.
 
-    Fails **closed**. This block previously sat inside a bare ``except: pass``,
-    so a missing company, an absent ``geo_fencing`` relation or a geopy timeout
-    inside the location check silently allowed the punch -- precisely the case
-    the fence exists to stop. An enabled fence that cannot be evaluated now
-    denies instead.
+    What is checked, and how the checks combine, is decided in ``attendance.methods.punch_restrictions``,
+    the same place the web views ask. For a company with only the original fence the answers are the
+    ones this endpoint always gave: ``None`` inside it, a 400 outside it, a 400 with the serializer's errors
+    for a missing or malformed coordinate. The network list is checked here only for a treatment that
+    switches that on.
 
-    A company with no ``GeoFencing`` row, or one whose fence is switched off, is
-    not using the feature: there is nothing to enforce and the punch proceeds.
+    Fails **closed**. This block previously sat inside a bare ``except: pass``, so a missing company, an
+    absent relation or a geopy timeout silently allowed the punch -- precisely the case the restriction
+    exists to stop. A restriction that is on but cannot be evaluated denies instead.
+
+    A caller with no employee record, or an employee with no company, has nothing to be restricted by and
+    the punch proceeds: nothing downstream could attribute it anyway.
     """
-    # Each lookup is resolved separately and on its own terms. An earlier
-    # version wrapped the lot in `except (ObjectDoesNotExist, AttributeError)`,
-    # which is barely narrower than the bare except it replaced:
-    # RelatedObjectDoesNotExist subclasses AttributeError, so any unrelated
-    # attribute error in this chain also read as "no fence, carry on" -- the
-    # same fail-open shape, one level down.
+    from attendance.methods.punch_restrictions import (
+        MOBILE,
+        NEITHER,
+        NETWORK,
+        OUTSIDE,
+        UNVERIFIED,
+        evaluate_punch,
+    )
+    from geofencing.serializers import EmployeeLocationSerializer
+    from horilla.client_ip import client_ip
+
     employee = getattr(request.user, "employee_get", None)
     if employee is None:
-        # No employee record: nothing downstream can attribute a punch anyway.
         return None
-
     company = employee.get_company()
     if company is None:
         return None
 
     try:
-        geo_fencing = company.geo_fencing
-    except ObjectDoesNotExist:
-        # No GeoFencing row for this company: the feature is not in use here.
-        return None
-
-    if not geo_fencing.start:
-        return None
-
-    from geofencing.views import GeoFencingEmployeeLocationCheckAPIView
-
-    try:
-        response = GeoFencingEmployeeLocationCheckAPIView().post(request)
+        decision = evaluate_punch(
+            employee,
+            fence_company=company,
+            ip_company=company,
+            latitude=request.data.get("latitude"),
+            longitude=request.data.get("longitude"),
+            ip=lambda: client_ip(request),
+            channel=MOBILE,
+            clock_out=clock_out,
+        )
     except Exception:
         logger.exception(
-            "Geo-fence location check failed for employee %s; denying the punch",
+            "Punch restriction check failed for employee %s; denying the punch",
             getattr(request.user, "id", None),
         )
         return Response(
@@ -113,7 +119,35 @@ def geofence_denial(request):
             status=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
 
-    return response if response.status_code != 200 else None
+    if decision.allowed:
+        return None
+    if decision.reason == OUTSIDE:
+        return Response(
+            {"message": "Outside the geofence"}, status=status.HTTP_400_BAD_REQUEST
+        )
+    if decision.reason == UNVERIFIED:
+        serializer = EmployeeLocationSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        # well-formed but not a place on the globe: unverifiable, as it was when the distance maths raised
+        return Response(
+            {"error": _("Could not verify your location. Please try again.")},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    if decision.reason == NETWORK:
+        return Response(
+            {"message": _("Your current network is not authorized.")},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    # NEITHER, or any reason a later change adds: refuse rather than guess
+    return Response(
+        {
+            "message": _(
+                "You are not at a permitted work location or on an authorized network."
+            )
+        },
+        status=status.HTTP_400_BAD_REQUEST,
+    )
 
 
 def query_dict(data):
@@ -138,7 +172,7 @@ class ClockInAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        if not request.user.employee_get.check_online():
+        if not is_clocked_in(request.user):
             denial = geofence_denial(request)
             if denial is not None:
                 return denial
@@ -147,50 +181,23 @@ class ClockInAPIView(APIView):
             if request.__dict__.get("datetime"):
                 datetime_now = request.datetime
             if employee and work_info is not None:
-                shift = work_info.shift_id
                 date_today = date.today()
                 if request.__dict__.get("date"):
                     date_today = request.date
-                attendance_date = date_today
-                day = date_today.strftime("%A").lower()
-                day = EmployeeShiftDay.objects.get(day=day)
                 now = datetime.now().strftime("%H:%M")
                 if request.__dict__.get("time"):
                     now = request.time.strftime("%H:%M")
-                now_sec = strtime_seconds(now)
-                mid_day_sec = strtime_seconds("12:00")
-                minimum_hour, start_time_sec, end_time_sec = shift_schedule_today(
-                    day=day, shift=shift
-                )
-                if start_time_sec > end_time_sec:
-                    # night shift
-                    # ------------------
-                    # Night shift in Horilla consider a 24 hours from noon to next day noon,
-                    # the shift day taken today if the attendance clocked in after 12 O clock.
-
-                    if mid_day_sec > now_sec:
-                        # Here you need to create attendance for yesterday
-
-                        date_yesterday = date_today - timedelta(days=1)
-                        day_yesterday = date_yesterday.strftime("%A").lower()
-                        day_yesterday = EmployeeShiftDay.objects.get(day=day_yesterday)
-                        (
-                            minimum_hour,
-                            start_time_sec,
-                            end_time_sec,
-                        ) = shift_schedule_today(day=day_yesterday, shift=shift)
-                        attendance_date = date_yesterday
-                        day = day_yesterday
+                punch_day = clock_in_day(employee, work_info, date_today, now)
                 clock_in_attendance_and_activity(
                     employee=employee,
                     date_today=date_today,
-                    attendance_date=attendance_date,
-                    day=day,
+                    attendance_date=punch_day["attendance_date"],
+                    day=punch_day["day"],
                     now=now,
-                    shift=shift,
-                    minimum_hour=minimum_hour,
-                    start_time=start_time_sec,
-                    end_time=end_time_sec,
+                    shift=punch_day["shift"],
+                    minimum_hour=punch_day["minimum_hour"],
+                    start_time=punch_day["start_time_sec"],
+                    end_time=punch_day["end_time_sec"],
                     in_datetime=datetime_now,
                 )
                 return Response({"message": "Clocked-In"}, status=200)
@@ -215,10 +222,10 @@ class ClockOutAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        denial = geofence_denial(request)
+        denial = geofence_denial(request, clock_out=True)
         if denial is not None:
             return denial
-        if request.user.employee_get.check_online():
+        if is_clocked_in(request.user):
             current_date = date.today()
             current_time = datetime.now().time()
             current_datetime = datetime.now()
@@ -930,7 +937,7 @@ class OfflineEmployeesListView(APIView):
                 When(
                     leaverequest__start_date__lte=today,
                     leaverequest__end_date__gte=today,
-                    leaverequest__status="approved",
+                    leaverequest__status__in=["approved", "cancel_requested"],
                     then=Value("On Leave"),
                 ),
                 When(

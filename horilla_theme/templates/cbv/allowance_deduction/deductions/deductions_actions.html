@@ -1,5 +1,19 @@
 {% load i18n %}
 <div class="flex items-center justify-center gap-1">
+    {% if perms.payroll.view_payslip %}
+        <a
+            class="oh-btn oh-btn--light-bkg oh-btn--sq-sm"
+            href="{% url 'payroll-component-report-detail' 'deduction' instance.id %}"
+            onclick="event.stopPropagation();"
+            title="{% trans 'Report' %}"
+        >
+            <ion-icon
+                name="bar-chart-outline"
+                role="img"
+                class="md hydrated"
+            ></ion-icon>
+        </a>
+    {% endif %}
     {% if perms.payroll.change_deduction %}
         <a
             class="oh-btn oh-btn--light-bkg oh-btn--sq-sm"
@@ -18,7 +32,25 @@
             ></ion-icon>
         </a>
     {% endif %}
-    {% if perms.payroll.delete_deduction %}
+    {# A standard pay item cannot be deleted -- the loan and penalty  #}
+{# generators read it. Disabled rather than hidden, so the column   #}
+{# stays visibly consistent instead of just quietly missing a row.  #}
+{% if perms.payroll.delete_deduction %}
+        {% if instance.is_system %}
+        <button
+            type="button"
+            class="oh-btn oh-btn--danger oh-btn--disabled oh-btn--sq-sm"
+            disabled
+            onclick="event.preventDefault()"
+            title="{% trans 'Standard pay item — cannot be deleted' %}"
+        >
+            <ion-icon
+                name="trash-outline"
+                role="img"
+                class="md hydrated"
+            ></ion-icon>
+        </button>
+        {% else %}
         <a
             class="oh-btn oh-btn--danger oh-btn--sq-sm"
             hx-get="{% url 'generic-delete' %}?model=payroll.Deduction&pk={{instance.id}}"
@@ -33,5 +65,6 @@
                 class="md hydrated"
             ></ion-icon>
         </a>
+        {% endif %}
     {% endif %}
 </div>

@@ -3,7 +3,7 @@ This module is used to register django models
 """
 
 import ipaddress
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from django.apps import apps
 from django.contrib import messages
@@ -96,11 +96,12 @@ class Company(HorillaModel):
 
     company = models.CharField(max_length=50, verbose_name=_("Name"))
     hq = models.BooleanField(default=False)
-    address = models.TextField(max_length=255)
-    country = models.CharField(max_length=50)
-    state = models.CharField(max_length=50)
-    city = models.CharField(max_length=50)
-    zip = models.CharField(max_length=20)
+    # Nullable so a company can be created from just a name (master data import).
+    address = models.TextField(max_length=255, null=True)
+    country = models.CharField(max_length=50, null=True)
+    state = models.CharField(max_length=50, null=True)
+    city = models.CharField(max_length=50, null=True)
+    zip = models.CharField(max_length=20, null=True)
     icon = models.FileField(
         upload_to=upload_path,
         null=True,
@@ -123,10 +124,12 @@ class Company(HorillaModel):
         return str(self.company)
 
     def company_icon_with_name(self):
+        from django.templatetags.static import static
 
+        icon_url = self.icon.url if self.icon else static("images/ui/auth-logo.png")
         return format_html(
             '<img src="{}" style="width: 30px; border-radius: 100%; display:inline;" class="oh-profile__image" alt="" /> {}',
-            self.icon.url,
+            icon_url,
             self.company,
         )
 
@@ -313,6 +316,15 @@ class JobPosition(HorillaModel):
         verbose_name=_("Department"),
     )
     company_id = models.ManyToManyField(Company, blank=True, verbose_name=_("Company"))
+    headcount = models.PositiveIntegerField(
+        default=0,
+        verbose_name=_("Headcount"),
+        help_text=_(
+            "How Many People This Position Is Planned To Have. "
+            "Recruitments For It Can Only Open As Many Vacancies As Are Still Free. "
+            "0 Means No Limit."
+        ),
+    )
 
     objects = HorillaCompanyManager("department_id__company_id")
 
@@ -323,6 +335,49 @@ class JobPosition(HorillaModel):
 
         verbose_name = _("Job Position")
         verbose_name_plural = _("Job Positions")
+
+    def filled_count(self):
+        """Active employees currently in this position."""
+        from employee.models import EmployeeWorkInformation
+
+        return (
+            EmployeeWorkInformation.objects.entire()
+            .filter(job_position_id=self, employee_id__is_active=True)
+            .count()
+        )
+
+    def open_vacancy_count(self, exclude_recruitment=None):
+        """
+        Vacancies already being recruited for in this position: what each open recruitment still has to fill
+        (its vacancy less the people it has hired, who are counted as employees once they join).
+        """
+        from django.db.models import Q
+
+        from recruitment.models import Recruitment
+
+        recruitments = (
+            Recruitment.objects.entire()
+            .filter(closed=False, is_active=True)
+            .filter(Q(open_positions=self) | Q(job_position_id=self))
+            .distinct()
+        )
+        if exclude_recruitment is not None and getattr(exclude_recruitment, "pk", None):
+            recruitments = recruitments.exclude(pk=exclude_recruitment.pk)
+        return sum(recruitment.unfilled_for(self) for recruitment in recruitments)
+
+    def available_vacancies(self, exclude_recruitment=None):
+        """
+        How many more vacancies a recruitment may open for this position: the headcount less the people in it
+        and the vacancies already open. ``None`` when the position has no headcount set (no limit).
+        """
+        if not self.headcount:
+            return None
+        return max(
+            self.headcount
+            - self.filled_count()
+            - self.open_vacancy_count(exclude_recruitment),
+            0,
+        )
 
     def __str__(self):
         return str(self.job_position + " - (" + self.department_id.department) + ")"
@@ -650,7 +705,12 @@ class RotatingWorkTypeAssign(HorillaModel):
         ordering = ["-next_change_date", "-employee_id__employee_first_name"]
 
     def clean(self):
-        if self.start_date < timezone.now().date():
+        start_date = self.start_date
+        if isinstance(start_date, datetime):
+            start_date = start_date.date()
+        if start_date is None:
+            raise ValidationError(_("Start date is required."))
+        if start_date < timezone.now().date():
             raise ValidationError(_("Date must be greater than or equal to today"))
 
         if self.is_active and self.employee_id is not None:
@@ -714,7 +774,7 @@ class RotatingWorkTypeAssign(HorillaModel):
         """
 
         if self.is_active:
-            return "Is Active"
+            return "Active"
         else:
             return "Archived"
 
@@ -1288,7 +1348,7 @@ class RotatingShiftAssign(HorillaModel):
         """
 
         if self.is_active:
-            return "Is Active"
+            return "Active"
         else:
             return "Archived"
 
@@ -1328,7 +1388,12 @@ class RotatingShiftAssign(HorillaModel):
             if siblings.exists() and siblings.first().id != self.id:
                 raise ValidationError(_("Only one active record allowed per employee"))
 
-        if self.start_date < timezone.now().date():
+        start_date = self.start_date
+        if isinstance(start_date, datetime):
+            start_date = start_date.date()
+        if start_date is None:
+            raise ValidationError(_("Start date is required."))
+        if start_date < timezone.now().date():
             raise ValidationError(_("Date must be greater than or equal to today"))
 
 
@@ -1342,6 +1407,12 @@ class Roster(HorillaModel):
     Forward-planning shift roster entry: one employee, one date, one shift.
     Planners assign shifts in advance; employees see published entries via My Roster.
     """
+
+    SOURCE_CHOICES = [
+        ("manual", _("Manual")),
+        ("request", _("Shift Request")),
+        ("rotation", _("Rotating Shift")),
+    ]
 
     employee = models.ForeignKey(
         "employee.Employee",
@@ -1361,6 +1432,8 @@ class Roster(HorillaModel):
     department = models.ForeignKey(
         "base.Department",
         on_delete=models.CASCADE,
+        null=True,
+        blank=True,
         related_name="roster_entries",
         verbose_name=_("Department"),
     )
@@ -1378,6 +1451,29 @@ class Roster(HorillaModel):
         max_length=200,
         blank=True,
         verbose_name=_("Notes"),
+    )
+    source = models.CharField(
+        max_length=10,
+        choices=SOURCE_CHOICES,
+        default="manual",
+        verbose_name=_("Source"),
+    )
+    start_time = models.TimeField(
+        null=True,
+        blank=True,
+        verbose_name=_("Start Time"),
+    )
+    end_time = models.TimeField(
+        null=True,
+        blank=True,
+        verbose_name=_("End Time"),
+    )
+    minimum_working_hour = models.CharField(
+        max_length=5,
+        null=True,
+        blank=True,
+        validators=[validate_time_format],
+        verbose_name=_("Minimum Working Hours"),
     )
     created_by = models.ForeignKey(
         "employee.Employee",
@@ -1398,6 +1494,103 @@ class Roster(HorillaModel):
     def __str__(self):
         shift_label = "OFF" if self.is_off else self.shift or "-"
         return f"{self.employee} — {self.date} — {shift_label}"
+
+    @classmethod
+    def day_info(cls, employee, day, include_drafts=False):
+        """
+        Resolve one employee on one date.
+
+        Parameters:
+            employee: an Employee instance or id.
+            day: the date to resolve.
+            include_drafts: when True, unpublished rows count too.
+
+        Returns:
+            ResolvedDay
+        """
+        from base.methods import resolve_days
+
+        return resolve_days([employee], day, day, include_drafts).day(employee, day)
+
+    @classmethod
+    def off_dates(cls, employee, start, end, include_drafts=False):
+        """
+        The non-working dates of one employee in a range.
+
+        Parameters:
+            employee: an Employee instance or id.
+            start: first date.
+            end: last date.
+            include_drafts: when True, unpublished rows count too.
+
+        Returns:
+            dict of date to kind ("week_off", "holiday" or "company_leave").
+        """
+        from base.methods import resolve_days
+
+        return resolve_days([employee], start, end, include_drafts).off_dates(
+            employee, start, end
+        )
+
+    @classmethod
+    def off_sets(cls, employee, start, end, include_drafts=False):
+        """
+        The holiday dates and week-off dates of one employee in a range.
+
+        Parameters:
+            employee: an Employee instance or id.
+            start: first date.
+            end: last date.
+            include_drafts: when True, unpublished rows count too.
+
+        Returns:
+            tuple of (holidays, week_offs), each a set of dates. Week-offs cover roster
+            off days, company leave, and days the default shift has no schedule.
+        """
+        from base.methods import resolve_days
+
+        return resolve_days([employee], start, end, include_drafts).off_sets(employee)
+
+    @classmethod
+    def shift_days(cls, employee, start, end, only_changed=False, include_drafts=False):
+        """
+        The working dates of one employee in a range.
+
+        Parameters:
+            employee: an Employee instance or id.
+            start: first date.
+            end: last date.
+            only_changed: when True, leave out days that follow the default shift.
+            include_drafts: when True, unpublished rows count too.
+
+        Returns:
+            dict of date to ResolvedDay.
+        """
+        from base.methods import resolve_days
+
+        return resolve_days([employee], start, end, include_drafts).shift_days(
+            employee, start, end, only_changed
+        )
+
+    @classmethod
+    def shift_day_for_punch(cls, employee, punch, yesterday_open=False):
+        """
+        The shift day a clock-in belongs to.
+
+        Parameters:
+            employee: an Employee instance or id.
+            punch: the datetime of the punch.
+            yesterday_open: True when yesterday's attendance has no clock-out yet.
+
+        Returns:
+            tuple of the attendance date and its ResolvedDay.
+        """
+        from base.methods import resolve_days
+
+        day = punch.date()
+        return resolve_days(
+            [employee], day - timedelta(days=1), day
+        ).shift_day_for_punch(employee, punch, yesterday_open)
 
 
 class RosterPublishLog(models.Model):
@@ -1627,10 +1820,15 @@ class WorkTypeRequest(HorillaModel):
 
     def clean(self):
         request = getattr(horilla_middlewares._thread_locals, "request", None)
+        requested_date = self.requested_date
+        if isinstance(requested_date, datetime):
+            requested_date = requested_date.date()
+        if requested_date is None:
+            raise ValidationError(_("Requested date is required."))
         if not request.user.is_superuser:
-            if self.requested_date < timezone.now().date():
+            if requested_date < timezone.now().date():
                 raise ValidationError(_("Date must be greater than or equal to today"))
-        if self.requested_till and self.requested_till < self.requested_date:
+        if self.requested_till and self.requested_till < requested_date:
             raise ValidationError(
                 _("End date must be greater than or equal to start date")
             )
@@ -1895,10 +2093,15 @@ class ShiftRequest(HorillaModel):
     def clean(self):
 
         request = getattr(horilla_middlewares._thread_locals, "request", None)
+        requested_date = self.requested_date
+        if isinstance(requested_date, datetime):
+            requested_date = requested_date.date()
+        if requested_date is None:
+            raise ValidationError(_("Requested date is required."))
         if not request.user.is_superuser:
-            if not self.pk and self.requested_date < timezone.now().date():
+            if not self.pk and requested_date < timezone.now().date():
                 raise ValidationError(_("Date must be greater than or equal to today"))
-        if self.requested_till and self.requested_till < self.requested_date:
+        if self.requested_till and self.requested_till < requested_date:
             raise ValidationError(
                 _("End date must be greater than or equal to start date")
             )
@@ -2404,6 +2607,40 @@ class MultipleApprovalCondition(HorillaModel):
 
         return managers
 
+    def get_description(self):
+        """
+        Plain-language summary of this approval rule, for the detail view --
+        what has to be true, and who has to approve it, in one sentence.
+        """
+        condition = _("%(field)s %(operator)s %(value)s") % {
+            "field": self.get_condition_field() or "",
+            "operator": (self.get_condition_operator() or "").lower(),
+            "value": self.get_condition_value() or "",
+        }
+        from base.templatetags.basefilters import readable
+
+        manager_names = [
+            (
+                manager.get_full_name()
+                if hasattr(manager, "get_full_name")
+                else readable(str(manager)).strip()
+            )
+            for manager in self.approval_managers()
+        ]
+        if manager_names:
+            return _(
+                "For the %(department)s department, when %(condition)s, "
+                "approval is required in order from: %(managers)s."
+            ) % {
+                "department": self.department,
+                "condition": condition,
+                "managers": ", then ".join(manager_names),
+            }
+        return _(
+            "For the %(department)s department, when %(condition)s, "
+            "approval is required, but no managers are configured yet."
+        ) % {"department": self.department, "condition": condition}
+
 
 class MultipleApprovalManagers(models.Model):
     """
@@ -2519,6 +2756,15 @@ class Announcement(HorillaModel):
     )
     company_id = models.ManyToManyField(
         Company, blank=True, related_name="announcement", verbose_name=_("Company")
+    )
+    is_visible_to_all = models.BooleanField(
+        default=True,
+        verbose_name=_("Publish to all"),
+        help_text=_(
+            "When enabled, the announcement is visible to every employee in "
+            "the selected company. Disable it to restrict visibility to the "
+            "employees/department/job position selected below."
+        ),
     )
     disable_comments = models.BooleanField(
         default=False, verbose_name=_("Disable Comments")
@@ -2642,6 +2888,10 @@ class EmailLog(models.Model):
 
     def __str__(self) -> str:
         return f"{self.subject} {self.to}"
+
+    def subject_display(self):
+        """The subject HTML-escaped, for list cells that render values as safe."""
+        return format_html("{}", self.subject)
 
     def status_display(self):
         status = dict(self.statuses).get(self.status)
@@ -2778,6 +3028,317 @@ class AttendanceAllowedIP(models.Model):
         return f"AttendanceAllowedIP ({company}) - {'enabled' if self.is_enabled else 'disabled'}"
 
 
+class PunchScopedModel(HorillaModel):
+    """
+    A rule about where or how an employee may punch. It always belongs to one company, and reaches that
+    company's employees as follows:
+
+    * with nothing assigned it reaches the whole company;
+    * employees named on it are always reached;
+    * beyond them, an employee is reached when they match every group filled in (department, job position,
+      job role, shift, work type); a group left empty does not narrow anything;
+    * employees excluded on it are never reached, whatever else says.
+
+    An employee can be reached by any number of rules.
+    """
+
+    company_id = models.ForeignKey(
+        Company,
+        on_delete=models.CASCADE,
+        related_name="%(class)ss",
+        verbose_name=_("Company"),
+    )
+    departments = models.ManyToManyField(
+        "base.Department",
+        blank=True,
+        related_name="%(class)ss",
+        verbose_name=_("Departments"),
+    )
+    job_positions = models.ManyToManyField(
+        "base.JobPosition",
+        blank=True,
+        related_name="%(class)ss",
+        verbose_name=_("Job Positions"),
+    )
+    job_roles = models.ManyToManyField(
+        "base.JobRole",
+        blank=True,
+        related_name="%(class)ss",
+        verbose_name=_("Job Roles"),
+    )
+    shifts = models.ManyToManyField(
+        "base.EmployeeShift",
+        blank=True,
+        related_name="%(class)ss",
+        verbose_name=_("Shifts"),
+    )
+    work_types = models.ManyToManyField(
+        "base.WorkType",
+        blank=True,
+        related_name="%(class)ss",
+        verbose_name=_("Work Types"),
+    )
+    employees = models.ManyToManyField(
+        "employee.Employee",
+        blank=True,
+        related_name="%(class)ss",
+        verbose_name=_("Employees"),
+    )
+    excluded_employees = models.ManyToManyField(
+        "employee.Employee",
+        blank=True,
+        related_name="%(class)s_exclusions",
+        verbose_name=_("Excluded Employees"),
+    )
+
+    # (the field on the rule, the matching column of an employee's work information)
+    GROUPS = (
+        ("departments", "department_id_id"),
+        ("job_positions", "job_position_id_id"),
+        ("job_roles", "job_role_id_id"),
+        ("shifts", "shift_id_id"),
+        ("work_types", "work_type_id_id"),
+    )
+    ASSIGNMENTS = tuple(name for name, _column in GROUPS) + ("employees",)
+    # everything read to decide who a rule reaches: load these together
+    PREFETCH = ASSIGNMENTS + ("excluded_employees",)
+
+    class Meta:
+        abstract = True
+
+    def _group_ids(self):
+        """``{work information column: ids}`` for each group that is filled in."""
+        picked = {}
+        for name, column in self.GROUPS:
+            ids = {item.pk for item in getattr(self, name).all()}
+            if ids:
+                picked[column] = ids
+        return picked
+
+    def reach_count(self):
+        """How many active employees of the company this rule reaches (the same rule as ``applies_to``)."""
+        return self.reached_employees().count()
+
+    def reached_ids(self):
+        """The ids of the active employees of the company this rule reaches."""
+        return set(self.reached_employees().values_list("pk", flat=True))
+
+    def reached_employees(self):
+        """The active employees of the company this rule reaches (the same rule as ``applies_to``)."""
+        from employee.models import Employee
+
+        people = Employee.objects.entire().filter(
+            is_active=True, employee_work_info__company_id=self.company_id_id
+        )
+        named = [item.pk for item in self.employees.all()]
+        groups = self._group_ids()
+        if named or groups:
+            reached = Q(pk__in=named)
+            if groups:
+                reached |= Q(
+                    **{
+                        f"employee_work_info__{column}__in": ids
+                        for column, ids in groups.items()
+                    }
+                )
+            people = people.filter(reached)
+        return people.exclude(
+            pk__in=[item.pk for item in self.excluded_employees.all()]
+        )
+
+    def applies_to(self, employee):
+        """True when this rule reaches ``employee``; see the class description."""
+        work_info = getattr(employee, "employee_work_info", None)
+        if getattr(work_info, "company_id_id", None) != self.company_id_id:
+            return False
+        if any(item.pk == employee.pk for item in self.excluded_employees.all()):
+            return False
+        named = {item.pk for item in self.employees.all()}
+        groups = self._group_ids()
+        if not named and not groups:
+            return True
+        if employee.pk in named:
+            return True
+        return bool(groups) and all(
+            getattr(work_info, column, None) in ids for column, ids in groups.items()
+        )
+
+    def assigned_directly(self, employee):
+        """True when ``employee`` is named on this rule."""
+        return any(item.pk == employee.pk for item in self.employees.all())
+
+    def is_assigned(self):
+        """False for a rule that reaches the whole company."""
+        return any(getattr(self, name).all() for name in self.ASSIGNMENTS)
+
+    def applies_to_summary(self):
+        """Who the rule reaches, in words."""
+        parts = []
+        for name in self.ASSIGNMENTS:
+            items = [str(item) for item in getattr(self, name).all()]
+            if items:
+                label = self._meta.get_field(name).verbose_name
+                parts.append(f"{label}: {', '.join(items)}")
+        if not parts:
+            # nothing narrows it: it applies to the company itself
+            parts.append(self.company_id.company)
+        left_out = [e.get_full_name() for e in self.excluded_employees.all()]
+        if left_out:
+            parts.append(f"{_('Excluding')}: {', '.join(left_out)}")
+        return " · ".join(parts)
+
+
+def validate_ip_network(value):
+    """An IP address or a network prefix (``203.0.113.0/24``)."""
+    try:
+        ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        raise ValidationError(
+            _("Invalid IP address or network prefix: %(value)s"),
+            params={"value": value},
+        )
+
+
+def split_networks(value):
+    """The addresses and ranges written in ``value``, separated by commas (or new lines), without blanks."""
+    return [
+        part.strip()
+        for part in str(value or "").replace("\n", ",").split(",")
+        if part.strip()
+    ]
+
+
+def validate_ip_networks(value):
+    """One or more IP addresses or network prefixes separated by commas; every one must be valid."""
+    parts = [part.strip() for part in str(value or "").split(",")]
+    if not any(parts):
+        raise ValidationError(_("Enter At Least One IP Address Or Network."))
+    for part in parts:
+        if not part:
+            raise ValidationError(_("Remove The Empty Entry Between The Commas."))
+        validate_ip_network(part)
+
+
+class ClockOutPolicy(models.Model):
+    """
+    Whether a place or a network restricts checking out. Off (the default) it restricts both ways, as it always
+    did. On, only checking in has to be inside the place or on the network: checking out is allowed from anywhere
+    as far as this one is concerned.
+    """
+
+    unrestricted_out = models.BooleanField(
+        default=False,
+        verbose_name=_("Unrestricted Check Out"),
+        help_text=_(
+            "When On, Only Checking In Has To Be Inside This One; Checking Out Is Allowed From Anywhere."
+        ),
+    )
+
+    class Meta:
+        abstract = True
+
+
+class AllowedNetwork(ClockOutPolicy, PunchScopedModel):
+    """
+    A network employees may punch from. It restricts the employees it reaches to the networks that reach
+    them, on top of the company's own default list in ``AttendanceAllowedIP.additional_data``.
+    """
+
+    label = models.CharField(max_length=100, verbose_name=_("Label"))
+    network = models.CharField(
+        max_length=512,
+        validators=[validate_ip_networks],
+        verbose_name=_("IP Addresses Or Networks"),
+        help_text=_(
+            "One or more addresses or ranges separated by commas, for example 10.0.20.65, 203.0.113.0/24."
+        ),
+    )
+    objects = HorillaCompanyManager(related_company_field="company_id")
+
+    class Meta:
+        ordering = ["label", "id"]
+        verbose_name = _("Allowed Network")
+        verbose_name_plural = _("Allowed Networks")
+
+    def __str__(self):
+        return f"{self.label} ({self.network})"
+
+
+class PunchTreatment(PunchScopedModel):
+    """
+    How the system treats an employee's punch when a company uses a location fence, an IP allow-list or both.
+    A company with no treatment is treated as before: every restriction that is switched on must be met.
+    """
+
+    ALL = "all"
+    ANY = "any"
+    LOCATION_ONLY = "location"
+    NETWORK_ONLY = "network"
+    NONE = "none"
+    MODE_CHOICES = [
+        (ALL, _("Every Active Restriction Must Be Met")),
+        (ANY, _("Any One Active Restriction Is Enough")),
+        (LOCATION_ONLY, _("Check The Location Only")),
+        (NETWORK_ONLY, _("Check The Network Only")),
+        (NONE, _("No Restriction")),
+    ]
+
+    # what an employee is treated as when nothing says otherwise
+    DEFAULT_MODE = ANY
+
+    mode = models.CharField(
+        max_length=20,
+        choices=MODE_CHOICES,
+        default=DEFAULT_MODE,
+        verbose_name=_("Treatment"),
+    )
+    check_ip_on_mobile = models.BooleanField(
+        default=False,
+        verbose_name=_("Check The Network On Mobile Punches"),
+        help_text=_(
+            "Off keeps the mobile app as it is: it is checked for location only."
+        ),
+    )
+    objects = HorillaCompanyManager(related_company_field="company_id")
+
+    class Meta:
+        verbose_name = _("Punch Treatment")
+        verbose_name_plural = _("Punch Treatments")
+
+    def __str__(self):
+        return f"{self.company_id.company}: {self.get_mode_display()}"
+
+
+class EmployeePunchTreatment(HorillaModel):
+    """
+    How the system treats one employee's punch, set from the Punch Treatments page. An employee with no row
+    here is treated as ``PunchTreatment.DEFAULT_MODE``. It takes the place of the default for that employee.
+    """
+
+    employee_id = models.OneToOneField(
+        "employee.Employee",
+        on_delete=models.CASCADE,
+        related_name="punch_treatment",
+        verbose_name=_("Employee"),
+    )
+    mode = models.CharField(
+        max_length=20,
+        choices=PunchTreatment.MODE_CHOICES,
+        default=PunchTreatment.DEFAULT_MODE,
+        verbose_name=_("Treatment"),
+    )
+    objects = HorillaCompanyManager(
+        related_company_field="employee_id__employee_work_info__company_id"
+    )
+
+    class Meta:
+        verbose_name = _("Employee Punch Treatment")
+        verbose_name_plural = _("Employee Punch Treatments")
+
+    def __str__(self):
+        return f"{self.employee_id}: {self.get_mode_display()}"
+
+
 class TrackLateComeEarlyOut(HorillaModel):
     is_enable = models.BooleanField(
         default=True,
@@ -2825,7 +3386,7 @@ class Holidays(HorillaModel):
     start_date = models.DateField(verbose_name=_("Start Date"))
     end_date = models.DateField(null=True, blank=True, verbose_name=_("End Date"))
     recurring = models.BooleanField(default=False, verbose_name=_("Recurring"))
-    is_specific = models.BooleanField(default=False, verbose_name=_("Is Specific"))
+    is_specific = models.BooleanField(default=False, verbose_name=_("Specific"))
     assigning_type = models.CharField(
         choices=ASSIGNING_TYPE,
         max_length=100,
@@ -2849,6 +3410,7 @@ class Holidays(HorillaModel):
     company_id = models.ForeignKey(
         Company,
         null=True,
+        blank=True,
         on_delete=models.PROTECT,
         verbose_name=_("Company"),
     )
@@ -2857,9 +3419,34 @@ class Holidays(HorillaModel):
     class Meta:
         verbose_name = _("Holiday")
         verbose_name_plural = _("Holidays")
+        constraints = [
+            # NULLs are distinct in a unique index, so company-scoped and
+            # global (company_id=None) holidays need separate constraints.
+            models.UniqueConstraint(
+                fields=["start_date", "end_date", "company_id"],
+                name="unique_holiday_dates_per_company",
+                violation_error_message=_(
+                    "A holiday already exists for this date range in this company."
+                ),
+            ),
+            models.UniqueConstraint(
+                fields=["start_date", "end_date"],
+                condition=models.Q(company_id__isnull=True),
+                name="unique_global_holiday_dates",
+                violation_error_message=_(
+                    "A holiday already exists for this date range for all companies."
+                ),
+            ),
+        ]
 
     def __str__(self):
         return self.name
+
+    def get_company_name(self):
+        return self.company_id.company if self.company_id else _("All Companies")
+
+    def get_available_for_all_status(self):
+        return _("No") if self.is_specific else _("Yes")
 
     def detail_view(self):
         """
@@ -3078,7 +3665,7 @@ class PenaltyAccounts(HorillaModel):
             verbose_name=_("Leave type"),
         )
         minus_leaves = models.FloatField(
-            default=0.0, null=True, verbose_name=_("Minus Leaves")
+            default=0.0, null=True, verbose_name=_("Deduct Leaves")
         )
         deduct_from_carry_forward = models.BooleanField(
             default=False, verbose_name=_("Deduct from Carry Forward")
@@ -3091,6 +3678,12 @@ class PenaltyAccounts(HorillaModel):
 
     penalty_amount = models.FloatField(
         default=0.0, null=True, verbose_name=_("Penalty Amount")
+    )
+    additional_info = models.JSONField(
+        default=dict,
+        blank=True,
+        editable=False,
+        verbose_name=_("Additional Info"),
     )
 
     def get_delete_url(self):
@@ -3107,10 +3700,32 @@ class PenaltyAccounts(HorillaModel):
         return self.pk
 
     def penalty_type_col(self):
-        if apps.is_installed("attendance"):
-            if self.late_early_id:
-                return "Late come or Early out Penalty"
+        if apps.is_installed("attendance") and self.late_early_id:
+            return "Late come or Early out Penalty"
+        if apps.is_installed("leave") and self.leave_request_id:
             return "Leave Penalty"
+        return "Manual Penalty"
+
+    def penalty_reference_col(self):
+        """Describe the late come / early out record or leave request this penalty was applied for."""
+        if apps.is_installed("attendance") and self.late_early_id:
+            late_early = self.late_early_id
+            return (
+                f"{late_early.get_type()} - {late_early.attendance_id.attendance_date}"
+            )
+        if apps.is_installed("leave") and self.leave_request_id:
+            leave = self.leave_request_id
+            end_date = leave.end_date or leave.start_date
+            return f"{leave.leave_type_id} - {leave.start_date} to {end_date}"
+        return "-"
+
+    def penalty_date_col(self):
+        """Return the attendance date or leave start date this penalty was applied for."""
+        if apps.is_installed("attendance") and self.late_early_id:
+            return self.late_early_id.attendance_id.attendance_date
+        if apps.is_installed("leave") and self.leave_request_id:
+            return self.leave_request_id.start_date
+        return self.created_at.date() if self.created_at else "-"
 
     def clean(self) -> None:
         super().clean()
@@ -3277,4 +3892,44 @@ class CompanyLanguageSetting(HorillaModel):
     objects = models.Manager()
 
 
+class ForcePasswordChangeSetting(HorillaModel):
+    """
+    Per-company toggle for forcing newly created employees to change their
+    password on first login. A company without a row keeps the forced change
+    enabled.
+    """
+
+    is_enabled = models.BooleanField(default=True)
+    company_id = models.ForeignKey(
+        Company,
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        verbose_name=_("Company"),
+    )
+    objects = models.Manager()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company_id"],
+                condition=Q(company_id__isnull=False),
+                name="unique_force_password_change_per_company",
+            ),
+            models.UniqueConstraint(
+                Q(company_id__isnull=True),
+                condition=Q(company_id__isnull=True),
+                name="unique_force_password_change_all_companies",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Force password change for {self.company_id} is {'enabled' if self.is_enabled else 'disabled'}"
+
+
 # User.add_to_class("is_new_employee", models.BooleanField(default=False))
+
+
+# Installation intelligence is part of the core app, not an optional one: the model, the
+# terms screen, the reports and the settings page are all wired in from `base`.
+from base.telemetry.models import HorillaTelemetrySettings  # noqa: E402,F401

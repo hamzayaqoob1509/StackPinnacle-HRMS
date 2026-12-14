@@ -1,8 +1,8 @@
 import csv
-import importlib
 import json
 import os
 import re
+import sys
 from collections import defaultdict
 from io import BytesIO
 
@@ -26,9 +26,11 @@ from django.utils.decorators import method_decorator
 from django.utils.translation import gettext as _
 from django.views import View
 from django.views.decorators.csrf import csrf_protect
+from django.views.decorators.http import require_POST
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 from xhtml2pdf import pisa
 
 from base.methods import eval_validate, has_export_access
@@ -43,6 +45,7 @@ from horilla_views.cbv_methods import (
     hx_request_required,
     login_required,
     merge_dicts,
+    referrer_path,
 )
 from horilla_views.forms import SavedFilterForm
 from horilla_views.generic.cbv.views import HorillaFormView, HorillaListView
@@ -112,6 +115,33 @@ class ToggleColumn(View):
         return HttpResponse("success")
 
 
+def _resolve_form_class(class_path):
+    """
+    Resolve a caller-supplied "package.module.FormClass" path to a form class
+    without ever importing anything.
+
+    Importing a request-supplied module path would run that module's top-level
+    code, so an uploaded .py file placed under MEDIA_ROOT could be executed.
+    Only modules that are already loaded and belong to an installed app are
+    considered; a form that rendered a page has necessarily been imported.
+    """
+    if not isinstance(class_path, str) or "." not in class_path:
+        return None
+    module_name, class_name = class_path.rsplit(".", 1)
+    installed_roots = {
+        app_config.name.split(".")[0] for app_config in apps.get_app_configs()
+    }
+    if module_name.split(".")[0] not in installed_roots:
+        return None
+    module = sys.modules.get(module_name)
+    if module is None:
+        return None
+    form_class = getattr(module, class_name, None)
+    if isinstance(form_class, type) and issubclass(form_class, forms.BaseForm):
+        return form_class
+    return None
+
+
 @method_decorator(login_required, name="dispatch")
 class ReloadField(View):
     """
@@ -131,9 +161,7 @@ class ReloadField(View):
                 message=_("No matching query found."),
             )
 
-        module_name, class_name = class_path.rsplit(".", 1)
-        module = importlib.import_module(module_name)
-        form_class = getattr(module, class_name, None)
+        form_class = _resolve_form_class(class_path)
         if not (
             isinstance(form_class, type) and issubclass(form_class, forms.BaseForm)
         ):
@@ -162,7 +190,12 @@ class ReloadField(View):
         queryset = field.queryset
         choices = [(instance.id, instance) for instance in queryset]
         choices.insert(0, ("", "Select option"))
-        choices.append(("dynamic_create", "Dynamic create"))
+        choices.append(
+            (
+                "dynamic_create",
+                _("Create %(label)s") % {"label": field.label or cache_field},
+            )
+        )
 
         form_field = forms.ChoiceField
         if isinstance(field, forms.ModelMultipleChoiceField):
@@ -190,7 +223,11 @@ class ReloadField(View):
         return render(
             request,
             "generic/reload_select_field.html",
-            {"field": field, "dynamic_id": dynamic_id},
+            {
+                "field": field,
+                "dynamic_id": dynamic_id,
+                "view_id": request.GET.get("view_id", ""),
+            },
         )
 
 
@@ -272,10 +309,7 @@ class SavedFilter(HorillaFormView):
 
     def get_context_data(self, **kwargs) -> dict:
         context = super().get_context_data(**kwargs)
-        referrer = self.request.GET.get("referrer", "")
-        if referrer:
-            # Remove the protocol and domain part
-            referrer = "/" + "/".join(referrer.split("/")[3:])
+        referrer = referrer_path(self.request.GET.get("referrer", ""))
         context["path"] = self.request.GET.get("path", "")
         context["referrer"] = referrer
         return context
@@ -428,22 +462,28 @@ class HorillaDeleteConfirmationView(View):
                 MODEL_RELATED_PROTECTED_FIELD_MAP[instance._meta.model] = []
 
             def find_related_field(obj, related_instance):
+                related_model = related_instance._meta.concrete_model
                 for field in obj._meta.get_fields():
                     # Check if the field is a foreign key (or related model)
                     if isinstance(
                         field, (models.models.ForeignKey, models.models.OneToOneField)
                     ):
-                        # Get the field value
-                        field_value = getattr(obj, field.name)
-                        # If the field value matches the related instance, return the field name
-                        if field_value == related_instance:
-                            if "PROTECT" in field.remote_field.on_delete.__name__:
-                                MODEL_RELATED_PROTECTED_FIELD_MAP[
-                                    instance._meta.model
-                                ].append((field.name, field.verbose_name))
-                            MODEL_RELATED_FIELD_MAP[instance._meta.model].append(
-                                field.name
-                            )
+                        # Compare the stored id instead of getattr(obj, field.name):
+                        # that loads the related object, i.e. one query per foreign key
+                        # per related record, which made this dialog take many seconds
+                        # for records with thousands of related rows.
+                        if (
+                            field.related_model._meta.concrete_model
+                            is not related_model
+                            or getattr(obj, field.attname) != related_instance.pk
+                        ):
+                            continue
+                        # The field points at the record being deleted
+                        if "PROTECT" in field.remote_field.on_delete.__name__:
+                            MODEL_RELATED_PROTECTED_FIELD_MAP[
+                                instance._meta.model
+                            ].append((field.name, field.verbose_name))
+                        MODEL_RELATED_FIELD_MAP[instance._meta.model].append(field.name)
 
             find_related_field(instance, delete_object)
             app_label = instance._meta.app_label
@@ -796,23 +836,108 @@ _EXPORT_FORBIDDEN_PARTS = frozenset(
         "api_key",
         "api_secret",
         "otp",
+        "zk_password",
+        "bio_password",
+        "api_token",
     }
 )
 
+# Financial / payroll attributes. Unlike the credential names above these are
+# legitimately exportable, but only by users who may view the underlying data:
+# name -> permission required to read it through a generic export.
+_EXPORT_SENSITIVE_PARTS = {
+    # bank details (and the relation that reaches them from Employee)
+    "employee_bank_details": "employee.view_employeebankdetails",
+    "bank_name": "employee.view_employeebankdetails",
+    "account_number": "employee.view_employeebankdetails",
+    "branch": "employee.view_employeebankdetails",
+    "any_other_code1": "employee.view_employeebankdetails",
+    "any_other_code2": "employee.view_employeebankdetails",
+    # payroll
+    "net_pay": "payroll.view_payslip",
+    "gross_pay": "payroll.view_payslip",
+    "basic_pay": "payroll.view_payslip",
+    "contract_wage": "payroll.view_payslip",
+    "pay_head_data": "payroll.view_payslip",
+    "deduction": "payroll.view_payslip",
+    # contract wage / CTC
+    "wage": "payroll.view_contract",
+    "monthly_ctc": "payroll.view_contract",
+    "hourly_wage": "payroll.view_contract",
+    # work-info salary
+    "basic_salary": "employee.view_employeeworkinformation",
+    "salary_hour": "employee.view_employeeworkinformation",
+    # loans
+    "loan_amount": "payroll.view_loanaccount",
+    "installment_amount": "payroll.view_loanaccount",
+}
 
-@func_login_required
-def export_data(request, *args, **kwargs):
 
-    # =====================================================
-    # INPUT
-    # =====================================================
-    ids = eval_validate(request.POST.get("ids", "[]"))
-    columns = eval_validate(request.POST.get("columns", "[]"))
+def _export_part_allowed(user, part):
+    """Single choke point for every client-supplied export path segment."""
+    if part.startswith("_") or part in _EXPORT_FORBIDDEN_PARTS:
+        return False
+    perm = _EXPORT_SENSITIVE_PARTS.get(part)
+    if perm and not user.is_superuser and not user.has_perm(perm):
+        return False
+    return True
 
-    export_format = request.POST.get("format", "csv").lower()
-    file_name = request.POST.get("export_file_name", "quick_export")
 
-    date_range = request.session.get("report_date_range", "")
+_PLAIN_XLSX_MAX_WIDTH = 50
+
+
+def _plain_xlsx(file_name, headers, rows):
+    """An Excel file of just the styled header and the rows, each column as wide as its longest entry."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Export"
+    center = Alignment(horizontal="center", vertical="center")
+    fill = PatternFill(start_color="FFD700", fill_type="solid")
+    thin = Side(style="thin")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    widths = [len(str(header)) for header in headers]
+    for col, header in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=col)
+        cell.value = header
+        cell.fill = fill
+        cell.font = Font(bold=True)
+        cell.border = border
+        cell.alignment = center
+    for r_idx, row in enumerate(rows, start=2):
+        for c_idx, val in enumerate(row, start=1):
+            # Text carried through from user-entered data can execute when the workbook is opened.
+            ws.cell(row=r_idx, column=c_idx).value = safe_cell(val)
+            widths[c_idx - 1] = max(
+                widths[c_idx - 1], len(str(val if val is not None else ""))
+            )
+    for col, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(col)].width = min(
+            width + 2, _PLAIN_XLSX_MAX_WIDTH
+        )
+    ws.freeze_panes = "A2"
+    buf = BytesIO()
+    wb.save(buf)
+    response = HttpResponse(
+        buf.getvalue(),
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    response["Content-Disposition"] = f'attachment; filename="{file_name}.xlsx"'
+    return response
+
+
+def render_export_file(
+    request, export_format, file_name, headers, final_rows, date_range=None, titled=True
+):
+    """
+    The standard export file for headers and rows that are already worked out: Excel, PDF or CSV, with
+    the company, the title and the date range at the top. ``export_data`` builds its rows from a model;
+    an export with its own rows, like the allowance and deduction report, ends here too.
+
+    ``titled=False`` leaves that block off an Excel or CSV file: the styled header is the first row and each
+    column is as wide as its heading and content need. For an export that is a list of records to work with.
+    """
+    if date_range is None:
+        date_range = request.session.get("report_date_range", "")
 
     # =====================================================
     # COMPANY
@@ -827,138 +952,11 @@ def export_data(request, *args, **kwargs):
             logo_path = company.icon.path
 
     # =====================================================
-    # MODEL
-    # =====================================================
-    model_path = request.GET.get("model")
-    if not model_path:
-        return HorillaRedirect(request, message=_("No matching query found."))
-    app_label = model_path.split(".")[0]
-    model_name = model_path.split(".")[-1]
-    try:
-        model = apps.get_model(app_label, model_name)
-    except LookupError:
-        return HorillaRedirect(request, message=_("No matching query found."))
-    base_table = model._meta.db_table
-
-    # =====================================================
-    # EXPORT ACCESS CONTROL
-    # =====================================================
-    if not has_export_access(request, model):
-        messages.info(request, _("You don't have access to export this data"))
-        return HorillaRedirect(request)
-
-    # =====================================================
-    # SQL BUILD
-    # =====================================================
-    headers = []
-    select_sql = [f"{base_table}.id"]
-    method_columns = {}
-    select_index = 1
-
-    for label, field in columns:
-        headers.append(label)
-
-        if not field:
-            select_sql.append("''")
-            select_index += 1
-            continue
-
-        parts = field.split("__")
-
-        if len(parts) == 1:
-            try:
-                f = model._meta.get_field(parts[0])
-                if isinstance(f, (ForeignKey, OneToOneField)):
-                    select_sql.append(f"{base_table}.id")
-                    method_columns[select_index] = parts[0]
-                else:
-                    select_sql.append(f"{base_table}.{f.column}")
-            except FieldDoesNotExist:
-                select_sql.append(f"{base_table}.id")
-                method_columns[select_index] = parts[0]
-
-            select_index += 1
-            continue
-
-        select_sql.append(f"{base_table}.id")
-        method_columns[select_index] = field
-        select_index += 1
-
-    # =====================================================
-    # EXECUTE SQL
-    # =====================================================
-    if not ids:
-        return HttpResponse("No IDs provided")
-
-    # Re-derive the id list through the model's own manager instead of
-    # trusting the client-supplied `ids` as-is: `model.objects` applies
-    # this app's company/permission scoping (HorillaCompanyManager), the
-    # same scoping the originating list view relies on, while the raw SQL
-    # below has no access control of its own and would otherwise return
-    # rows for any id an authenticated user cares to submit, including
-    # records outside their company.
-    authorized_ids = list(model.objects.filter(id__in=ids).values_list("id", flat=True))
-    if not authorized_ids:
-        return HttpResponse("No IDs provided")
-
-    placeholders = ", ".join(["%s"] * len(authorized_ids))
-
-    query = f"""
-        SELECT {", ".join(select_sql)}
-        FROM {base_table}
-        WHERE {base_table}.id IN ({placeholders})
-    """
-
-    with connection.cursor() as cursor:
-        cursor.execute(query, authorized_ids)
-        rows = cursor.fetchall()
-
-    # =====================================================
-    # ORM CACHE
-    # =====================================================
-    objs = {o.id: o for o in model.objects.filter(id__in=authorized_ids)}
-
-    method_maps = {}
-    for idx, attr in method_columns.items():
-        method_maps[idx] = {}
-        for obj_id, obj in objs.items():
-            value = obj
-            for part in attr.split("__"):
-                if value is None:
-                    break
-                # The path is client-supplied. Refuse private attributes and
-                # the handful of names that would turn a quick export into a
-                # credential dump (employee_user_id__password, tokens, OTPs).
-                if part.startswith("_") or part in _EXPORT_FORBIDDEN_PARTS:
-                    value = None
-                    break
-                value = getattr(value, part, None)
-                if callable(value):
-                    # Client-supplied column paths can name any attribute,
-                    # so only ever invoke this codebase's own read-only
-                    # accessor convention (get_full_name, get_avatar,
-                    # get_<field>_display, ...). Calling anything else
-                    # would let an export column trigger an arbitrary
-                    # zero-arg instance method, including mutating ones
-                    # like delete()/save().
-                    value = value() if part.startswith("get_") else None
-            method_maps[idx][obj_id] = str(value) if value is not None else ""
-
-    # =====================================================
-    # FINAL ROWS
-    # =====================================================
-    final_rows = []
-
-    for row in rows:
-        row = list(row)
-        obj_id = row[0]
-        for idx, mmap in method_maps.items():
-            row[idx] = mmap.get(obj_id, "")
-        final_rows.append(row[1:])
-
-    # =====================================================
     # XLSX EXPORT (FIXED WIDTH – PERFORMANCE SAFE)
     # =====================================================
+    if export_format == "xlsx" and not titled:
+        return _plain_xlsx(file_name, headers, final_rows)
+
     if export_format == "xlsx":
         wb = Workbook()
         ws = wb.active
@@ -1057,14 +1055,175 @@ def export_data(request, *args, **kwargs):
     response["Content-Disposition"] = f'attachment; filename="{file_name}.csv"'
 
     writer = csv.writer(response)
-    writer.writerow([company_name])
-    writer.writerow([file_name])
-    writer.writerow([date_range])
-    writer.writerow([])
+    if titled:
+        writer.writerow([company_name])
+        writer.writerow([file_name])
+        writer.writerow([date_range])
+        writer.writerow([])
     writer.writerow(headers)
     writer.writerows(final_rows)
 
     return response
+
+
+@func_login_required
+def export_data(request, *args, **kwargs):
+
+    # =====================================================
+    # INPUT
+    # =====================================================
+    ids = eval_validate(request.POST.get("ids", "[]"))
+    columns = eval_validate(request.POST.get("columns", "[]"))
+
+    export_format = request.POST.get("format", "csv").lower()
+    # The modal lets the user clear the name, so fall back to the default.
+    # (and keep it to characters that are safe in a file name / header)
+    from horilla.horilla_middlewares import ExportOptionsMiddleware
+
+    file_name = (
+        ExportOptionsMiddleware._clean_name(request.POST.get("export_file_name", ""))
+        or "quick_export"
+    )
+
+    # =====================================================
+    # MODEL
+    # =====================================================
+    model_path = request.GET.get("model")
+    if not model_path:
+        return HorillaRedirect(request, message=_("No matching query found."))
+    app_label = model_path.split(".")[0]
+    model_name = model_path.split(".")[-1]
+    try:
+        model = apps.get_model(app_label, model_name)
+    except LookupError:
+        return HorillaRedirect(request, message=_("No matching query found."))
+    base_table = model._meta.db_table
+
+    # =====================================================
+    # EXPORT ACCESS CONTROL
+    # =====================================================
+    if not has_export_access(request, model):
+        messages.info(request, _("You don't have access to export this data"))
+        return HorillaRedirect(request)
+
+    # =====================================================
+    # SQL BUILD
+    # =====================================================
+    headers = []
+    select_sql = [f"{base_table}.id"]
+    method_columns = {}
+    select_index = 1
+
+    for label, field in columns:
+        headers.append(label)
+
+        if not field:
+            select_sql.append("''")
+            select_index += 1
+            continue
+
+        parts = field.split("__")
+
+        # Check every segment up front so plain model columns (which are
+        # selected straight from SQL and never reach the traversal loop)
+        # are covered by the same rules as related paths.
+        if not all(_export_part_allowed(request.user, p) for p in parts):
+            select_sql.append("''")
+            select_index += 1
+            continue
+
+        if len(parts) == 1:
+            try:
+                f = model._meta.get_field(parts[0])
+                if isinstance(f, (ForeignKey, OneToOneField)):
+                    select_sql.append(f"{base_table}.id")
+                    method_columns[select_index] = parts[0]
+                else:
+                    select_sql.append(f"{base_table}.{f.column}")
+            except FieldDoesNotExist:
+                select_sql.append(f"{base_table}.id")
+                method_columns[select_index] = parts[0]
+
+            select_index += 1
+            continue
+
+        select_sql.append(f"{base_table}.id")
+        method_columns[select_index] = field
+        select_index += 1
+
+    # =====================================================
+    # EXECUTE SQL
+    # =====================================================
+    if not ids:
+        return HttpResponse("No IDs provided")
+
+    # Re-derive the id list through the model's own manager instead of
+    # trusting the client-supplied `ids` as-is: `model.objects` applies
+    # this app's company/permission scoping (HorillaCompanyManager), the
+    # same scoping the originating list view relies on, while the raw SQL
+    # below has no access control of its own and would otherwise return
+    # rows for any id an authenticated user cares to submit, including
+    # records outside their company.
+    authorized_ids = list(model.objects.filter(id__in=ids).values_list("id", flat=True))
+    if not authorized_ids:
+        return HttpResponse("No IDs provided")
+
+    placeholders = ", ".join(["%s"] * len(authorized_ids))
+
+    query = f"""
+        SELECT {", ".join(select_sql)}
+        FROM {base_table}
+        WHERE {base_table}.id IN ({placeholders})
+    """
+
+    with connection.cursor() as cursor:
+        cursor.execute(query, authorized_ids)
+        rows = cursor.fetchall()
+
+    # =====================================================
+    # ORM CACHE
+    # =====================================================
+    objs = {o.id: o for o in model.objects.filter(id__in=authorized_ids)}
+
+    method_maps = {}
+    for idx, attr in method_columns.items():
+        method_maps[idx] = {}
+        for obj_id, obj in objs.items():
+            value = obj
+            for part in attr.split("__"):
+                if value is None:
+                    break
+                # The path is client-supplied. Refuse private attributes and
+                # the handful of names that would turn a quick export into a
+                # credential dump (employee_user_id__password, tokens, OTPs).
+                if not _export_part_allowed(request.user, part):
+                    value = None
+                    break
+                value = getattr(value, part, None)
+                if callable(value):
+                    # Client-supplied column paths can name any attribute,
+                    # so only ever invoke this codebase's own read-only
+                    # accessor convention (get_full_name, get_avatar,
+                    # get_<field>_display, ...). Calling anything else
+                    # would let an export column trigger an arbitrary
+                    # zero-arg instance method, including mutating ones
+                    # like delete()/save().
+                    value = value() if part.startswith("get_") else None
+            method_maps[idx][obj_id] = str(value) if value is not None else ""
+
+    # =====================================================
+    # FINAL ROWS
+    # =====================================================
+    final_rows = []
+
+    for row in rows:
+        row = list(row)
+        obj_id = row[0]
+        for idx, mmap in method_maps.items():
+            row[idx] = mmap.get(obj_id, "")
+        final_rows.append(row[1:])
+
+    return render_export_file(request, export_format, file_name, headers, final_rows)
 
 
 @method_decorator(login_required, name="dispatch")
@@ -1082,3 +1241,31 @@ class DynamicView(View):
             return HttpResponseForbidden("Invalid session key.")
 
         return render(request, "dynamic.html", {"field": field})
+
+
+@func_login_required
+@require_POST
+def existing_ids(request):
+    """
+    Which of the posted ids still exist for a model.
+
+    List views keep their selection in the browser (data-ids on the selection
+    store), so once records are deleted the store still holds their ids and the
+    "Unselect (N)" / "Update (N)" counts stay too high. The list asks this after
+    it reloads and drops the ids that are gone.
+    """
+    label = request.POST.get("model", "")
+    try:
+        model = apps.get_model(label)
+        ids = json.loads(request.POST.get("ids", "[]"))
+        if not isinstance(ids, list):
+            raise ValueError
+    except (LookupError, ValueError):
+        return JsonResponse({"ids": []}, status=400)
+    try:
+        existing = list(
+            model._base_manager.filter(pk__in=ids).values_list("pk", flat=True)
+        )
+    except (ValueError, TypeError):
+        return JsonResponse({"ids": []}, status=400)
+    return JsonResponse({"ids": [str(pk) for pk in existing]})

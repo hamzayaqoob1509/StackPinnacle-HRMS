@@ -5,12 +5,8 @@ import tempfile
 
 from django.test import SimpleTestCase, override_settings
 
-from base.methods import (
-    html_to_pdf,
-    pdf_attachment,
-    pdf_link_callback,
-    template_pdf,
-)
+from base.methods import PDF_REFUSED_URI as REFUSED
+from base.methods import html_to_pdf, pdf_attachment, pdf_link_callback, template_pdf
 
 
 class HtmlToPdfTests(SimpleTestCase):
@@ -82,14 +78,30 @@ class PdfLinkCallbackTests(SimpleTestCase):
         )
 
     def test_media_url_cannot_escape_the_media_folder(self):
-        self.assertEqual(pdf_link_callback("/media/../secret.txt"), "")
+        self.assertEqual(pdf_link_callback("/media/../secret.txt"), REFUSED)
 
     def test_missing_media_file_is_dropped(self):
-        self.assertEqual(pdf_link_callback("/media/company/missing.png"), "")
+        self.assertEqual(pdf_link_callback("/media/company/missing.png"), REFUSED)
 
-    def test_public_image_url_is_allowed(self):
-        url = "https://cdn.example.com/logo.png"
-        self.assertEqual(pdf_link_callback(url), url)
+    def test_remote_image_url_is_not_fetched(self):
+        # A hostname can resolve to an internal address, so nothing is fetched.
+        for url in (
+            "https://cdn.example.com/logo.png",
+            "http://metadata.internal.example/latest/meta-data/",
+        ):
+            self.assertEqual(pdf_link_callback(url), REFUSED, url)
+
+    def test_absolute_media_url_is_read_from_disk(self):
+        # Templates that build "<protocol>://<host>/media/..." still get the file.
+        self.assertEqual(
+            pdf_link_callback("https://hr.example.com/media/company/logo.png?v=2"),
+            os.path.realpath(self.logo),
+        )
+
+    def test_absolute_url_cannot_escape_the_media_folder(self):
+        self.assertEqual(
+            pdf_link_callback("https://hr.example.com/media/../secret.txt"), REFUSED
+        )
 
     def test_data_uri_is_allowed(self):
         uri = "data:image/png;base64,iVBORw0KGgo="
@@ -103,11 +115,57 @@ class PdfLinkCallbackTests(SimpleTestCase):
             "http://10.0.0.5/",
             "http://[::1]/",
         ):
-            self.assertEqual(pdf_link_callback(uri), "", uri)
+            self.assertEqual(pdf_link_callback(uri), REFUSED, uri)
 
     def test_local_file_and_other_schemes_are_refused(self):
         for uri in ("file:///etc/passwd", "/etc/passwd", "ftp://example.com/x"):
-            self.assertEqual(pdf_link_callback(uri), "", uri)
+            self.assertEqual(pdf_link_callback(uri), REFUSED, uri)
+
+    def test_null_byte_is_refused_not_raised(self):
+        self.assertEqual(pdf_link_callback("/media/a%00b.png"), REFUSED)
+
+
+class PdfRenderingLoadsNothingRefusedTests(SimpleTestCase):
+    """
+    The callback's answer is only half of it: xhtml2pdf treats an empty answer
+    as "no opinion" and loads the original URI itself. These render a real
+    PDF and check what xhtml2pdf then did.
+    """
+
+    @staticmethod
+    def _png(width):
+        from io import BytesIO
+
+        from PIL import Image
+
+        buf = BytesIO()
+        Image.new("RGB", (width, width), (200, 30, 30)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_a_remote_image_is_not_fetched(self):
+        from unittest.mock import patch
+
+        with (
+            patch("http.client.HTTPConnection") as http,
+            patch("http.client.HTTPSConnection") as https,
+        ):
+            pdf = html_to_pdf(
+                '<img src="http://169.254.169.254/latest/meta-data/x.png" />'
+                '<img src="https://cdn.example.com/logo.png" />'
+            )
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+        http.assert_not_called()
+        https.assert_not_called()
+
+    def test_a_file_outside_media_is_not_read(self):
+        # A 37 x 37 image only the original path could have produced.
+        outside = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+        self.addCleanup(os.remove, outside.name)
+        outside.write(self._png(37))
+        outside.close()
+        pdf = html_to_pdf(f'<img src="{outside.name}" />')
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+        self.assertNotIn(b"/Width 37", pdf)
 
 
 class ApiPayslipPdfFormatTests(SimpleTestCase):

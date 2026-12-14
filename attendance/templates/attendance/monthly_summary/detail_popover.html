@@ -180,6 +180,7 @@
             {{ r.clock_in|default:"—" }}{% if r.clock_out %} – {{ r.clock_out }}{% endif %}
             &nbsp;({{ r.worked_h }}h{{ r.worked_m|stringformat:"02d" }}m)
           </div>
+          {% if r.reason %}<div style="font-size:.7rem;color:#92400e;">&#9888; {{ r.reason }}</div>{% endif %}
         </div>
       {% endfor %}
     {% else %}
@@ -190,13 +191,15 @@
 {% elif metric == "absent" %}
   <div class="ms-pop-header" style="border-top:3px solid #dc3545;">
     <ion-icon name="close-circle-outline" style="color:#dc3545;"></ion-icon>
-    {% trans "Absent / Missing Out" %}
+    {% trans "Absent / Missing Out / Short Hours" %}
   </div>
   <div class="ms-pop-body">
     {% if records %}
       {% for r in records %}
       <div class="ms-pop-row">
         <span class="ms-pop-date" style="color:#dc3545;">{{ r.date|date:"D, d M Y" }}</span>
+        {% if r.short %}<span class="ms-pop-reg-badge" style="background:#fee2e2;color:#991b1b;" title="{% trans 'Worked / required' %}">{% trans "Short hours" %} {{ r.worked_label }}</span>{% endif %}
+        {% if r.half %}<span class="ms-pop-reg-badge" style="background:#fee2e2;color:#991b1b;">{% trans "Half" %}</span>{% endif %}
         {% if r.is_regularized %}<span class="ms-pop-reg-badge"><ion-icon name="checkmark-circle-outline" style="font-size:.7rem;"></ion-icon>{% trans "Regularized" %}</span>{% endif %}
       </div>
       {% endfor %}
@@ -296,7 +299,7 @@
     <ion-icon name="moon-outline" style="color:#6610f2;"></ion-icon>
     {% trans "Week Off" %}
     <span style="font-weight:400;font-size:.7rem;color:#6c757d;margin-left:6px;">
-      ({% if source == "roster" %}{% trans "from roster" %}{% else %}{% trans "company schedule" %}{% endif %})
+      ({% if source == "roster" %}{% trans "from roster" %}{% else %}{% trans "shift and company schedule" %}{% endif %})
     </span>
   </div>
   <div class="ms-pop-body">

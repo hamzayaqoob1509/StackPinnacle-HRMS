@@ -28,9 +28,19 @@ Things that are easy to get wrong:
   default is used instead. With `DEBUG=False`, Horilla refuses to start on a
   placeholder `SECRET_KEY`, an empty or `*` `ALLOWED_HOSTS`, or the default
   `DB_INIT_PASSWORD`.
-- **`AXES_PROXY_COUNT=1`** tells Horilla that Cloudflare is the one proxy in
-  front of nginx, so it sees each visitor's real address for login lockouts
-  and attendance IP rules. Change it if Cloudflare is removed.
+- **`HORILLA_TRUSTED_PROXIES`** lists nginx (`127.0.0.1,::1`) and Cloudflare's
+  published ranges (https://www.cloudflare.com/ips/), so Horilla sees each
+  visitor's real address for login lockouts and attendance IP rules. Without it
+  every visitor appears as `127.0.0.1` and one person's failed logins lock
+  everyone out. It replaced `AXES_PROXY_COUNT` in Horilla 2.3.0, which is no
+  longer read. Update it if Cloudflare changes its ranges or is removed.
+- **Usage statistics and version checks are off** in this fork's code. Keep
+  `HORILLA_TELEMETRY=0` and `HORILLA_VERSION_CHECK=0` in the settings file anyway,
+  so nothing is ever sent to telemetry.horilla.com.
+- **Week-offs come from roster rows, holidays and company leave**, as before
+  2.5.0. Leave `HORILLA_SHIFT_SCHEDULE_WEEK_OFFS` unset (or `0`). Setting it to
+  `1` turns on Horilla 2.5.0's rule that every weekday missing from an
+  employee's shift schedule is a week-off, which changes absent days and pay.
 - **Exactly one scheduler may run.** Its jobs (payslips, reminders) are not
   safe to run twice.
 - **Never print `/etc/horilla.env`.** The commands below load it without
@@ -53,17 +63,40 @@ cd /opt/horilla/app && sudo -u horilla git pull --ff-only && sudo -u horilla git
 /opt/horilla/venv/bin/pip install -r /opt/horilla/app/requirements.txt
 ```
 
-### 3. Only if the change adds migrations: back up, then migrate
+### 3. Only if the change adds migrations: stop, back up, then migrate
 
 Migration files are committed to the repo. Do not run `makemigrations` on the
 server.
 
+Stop the website and the scheduler first. The old code still running would
+read and write tables while the migrations change them (the 2.5.0 upgrade, for
+example, moves the department field of `leave_restrictleave`). The site is
+down from here until step 5.
+
+```bash
+sudo systemctl stop horilla-web horilla-scheduler && systemctl is-active horilla-web horilla-scheduler
+```
+
+Expect `inactive` twice. Then back up:
+
 ```bash
 sudo bash -c 'umask 077; set -a; . /etc/horilla.env; set +a; PGPASSWORD="$DB_PASSWORD" pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" --format=custom --no-owner --no-privileges -f /home/ec2-user/pre-deploy-$(date +%Y%m%d-%H%M).dump' && sudo chown ec2-user: ~/pre-deploy-*.dump && ls -lh ~/pre-deploy-*.dump
 ```
+
+See which migrations will run. Nothing is changed yet:
+
 ```bash
-cd /opt/horilla/app && sudo bash -c 'set -a; . /etc/horilla.env; set +a; runuser -u horilla -- /opt/horilla/venv/bin/python manage.py migrate --noinput'
+cd /opt/horilla/app && sudo bash -c 'set -a; . /etc/horilla.env; set +a; runuser -u horilla -- /opt/horilla/venv/bin/python manage.py migrate --plan' | tail -40
 ```
+
+Run them detached, so a dropped terminal session cannot stop them halfway:
+
+```bash
+cd /opt/horilla/app && sudo systemd-run --unit=horilla-migrate --wait --collect --pipe --working-directory=/opt/horilla/app bash -c 'set -a; . /etc/horilla.env; set +a; runuser -u horilla -- /opt/horilla/venv/bin/python manage.py migrate --noinput'
+```
+
+If the session drops, it keeps running; follow it with
+`sudo journalctl -u horilla-migrate -f`. Step 5 starts the services again.
 
 ### 4. Only if CSS, JavaScript, images or translations changed
 
@@ -80,6 +113,49 @@ sudo systemctl restart horilla-web horilla-scheduler && sleep 10 && systemctl is
 Expect `active` twice, `site: 200` and `-- No entries --`. The check sends the
 real hostname because Horilla answers 400 to any host not in `ALLOWED_HOSTS`,
 including `127.0.0.1`.
+
+## One time: deploying the Horilla 2.5.0 upgrade
+
+Do these with the normal steps above, in this order.
+
+1. **Do step 1, then check the tax formulas.** 2.5.0 checks a filing
+   status's Python tax formula before running it, and Run payroll skips anyone
+   whose formula it rejects. The checker comes with the new code, so run this
+   right after pulling; the site keeps running the old code meanwhile:
+   ```bash
+   cd /opt/horilla/app && sudo bash -c 'set -a; . /etc/horilla.env; set +a; runuser -u horilla -- /opt/horilla/venv/bin/python manage.py shell -c "
+   from payroll.models.models import FilingStatus
+   from payroll.methods.safe_tax_code import validate_tax_code
+   for fs in FilingStatus.objects.entire().filter(use_py=True):
+       try:
+           validate_tax_code(fs.python_code or \"\"); print(fs.pk, fs.filing_status, \"ok\")
+       except Exception as exc:
+           print(fs.pk, fs.filing_status, \"REJECTED:\", exc)
+   "'
+   ```
+   Every line should end in `ok`. Fix a rejected formula in Payroll →
+   Configuration → Filing Status before running payroll.
+2. **Do step 2** (the upgrade adds packages) **and step 3** (it adds
+   migrations).
+3. **Update the settings file** while the services are stopped. Edit it with
+   `sudo nano /etc/horilla.env` (do not print it):
+   - add `HORILLA_TRUSTED_PROXIES=127.0.0.1,::1,` followed by Cloudflare's
+     IPv4 and IPv6 ranges from https://www.cloudflare.com/ips/, comma-separated;
+   - delete the `AXES_PROXY_COUNT` line (2.5.0 no longer reads it);
+   - add `HORILLA_TELEMETRY=0` and `HORILLA_VERSION_CHECK=0`;
+   - leave `HORILLA_SHIFT_SCHEDULE_WEEK_OFFS` out.
+4. **Do steps 4 and 5.**
+5. **Check a login lockout records the real address.** Log in once with a
+   wrong password from your own browser, then:
+   ```bash
+   cd /opt/horilla/app && sudo bash -c 'set -a; . /etc/horilla.env; set +a; runuser -u horilla -- /opt/horilla/venv/bin/python manage.py shell -c "from axes.models import AccessAttempt; print(list(AccessAttempt.objects.values_list(\"ip_address\", flat=True)[:5]))"'
+   ```
+   Your own public address should be listed, not `127.0.0.1`. Then clear it
+   with `manage.py axes_reset`.
+6. **The first payroll after the upgrade** charges no "Leave Adjustment" for
+   leave approved late for the month before. Payslips made before the upgrade
+   are not recomputed, because 2.5.0 counts short hours and missing punches
+   differently. Check that month's late approvals by hand.
 
 ## Rolling back a deploy
 

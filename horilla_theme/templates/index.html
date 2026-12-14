@@ -49,7 +49,7 @@
         >
         <link
             rel="stylesheet"
-            href="{% static 'horilla_theme/assets/css/dark.css' %}"
+            href="{% static 'horilla_theme/assets/css/dark.css' %}?v=53"
         >
         <link
             href="{% static 'cdn/googleapi/css/inter-font-style.css' %}"
@@ -58,12 +58,23 @@
         <link href="{% static 'horilla_theme/assets/css/tailwind.css' %}" rel="stylesheet">
         <link href="{% static 'cdn/select2/css/select2.min.css' %}" rel="stylesheet">
 
-        <script src="{% static 'horilla_theme/assets/js/global.js' %}"></script>
+        <script src="{% static 'horilla_theme/assets/js/global.js' %}?v=2"></script>
+        {% trans "Choose or Drop a File Here" as hz_drop_single %}
+        {% trans "Choose or Drop Files Here" as hz_drop_multiple %}
+        {% trans "Remove" as hz_drop_remove %}
+        <script>
+            window.HZ_FILE_DROP_I18N = {
+                single: "{{ hz_drop_single|escapejs }}",
+                multiple: "{{ hz_drop_multiple|escapejs }}",
+                remove: "{{ hz_drop_remove|escapejs }}"
+            };
+        </script>
+        <script src="{% static 'horilla_theme/assets/js/file_dropzone.js' %}?v=1" defer></script>
         <script src="{% static 'cdn/hyperscript/script/_hyperscript.min.js' %}"></script>
         <!-- Load global.css after Select2 to ensure custom styles override Select2 defaults -->
         <link
             rel="stylesheet"
-            href="{% static 'horilla_theme/assets/css/global.css' %}"
+            href="{% static 'horilla_theme/assets/css/global.css' %}?v=4"
         >
         {% comment %} ?v= busts browser caches when this stylesheet changes
            (same trick as tourController.js in footer_scripts.html) - bump it
@@ -71,7 +82,7 @@
            happily cache. {% endcomment %}
         <link
             rel="stylesheet"
-            href="{% static 'horilla_theme/assets/css/v1_styles.css' %}?v=7"
+            href="{% static 'horilla_theme/assets/css/v1_styles.css' %}?v=26"
         >
         <link rel="stylesheet" href="{% static 'build/css/pivottable.min.css' %}">
         {% with theme=theme_obj %}
@@ -124,12 +135,6 @@
                 .usertablist li button.active,
                 .usertablist li button:hover{
                     border: 1px solid {{ theme_obj.primary_600|default:"#E54F38" }};
-                }
-
-                .myform input:focus, .myform select:focus, .myform textarea:focus,
-                .oh-input:focus, .oh-input:focus-visible, .oh-select:focus, .oh-select:focus-visible
-                {
-                    border: 1px solid {{ theme_obj.primary_600|default:"#E54F38" }} !important;
                 }
 
                 {% comment %} .oh-activity-sidebar {
@@ -230,6 +235,53 @@
                    left borders (validated/rejected/…) are semantic and untouched. */
                 .highlight-selected {
                     background: color-mix(in srgb, {{ theme.primary_600|default:"#E54F38" }} 12%, transparent) !important;
+                }
+                .highlight-selected .stickyleft,
+                .highlight-selected .stickyleft-second,
+                .highlight-selected .stickyright {
+                    /* Opaque (mixed onto white, not transparent): sticky cells
+                       must fully mask non-sticky column content that scrolls
+                       underneath them, the same way the unselected row's solid
+                       white background does -- a translucent tint here would
+                       let scrolled-under text bleed through visually. */
+                    background: color-mix(in srgb, {{ theme.primary_600|default:"#E54F38" }} 12%, white) !important;
+                }
+                /* Dark mode: mix onto each sticky column's own dark base (the
+                   same ones the rgba(255,166,0) tint below uses) instead of
+                   white, which showed up as pale-pink cells on selection. */
+                body.dark .highlight-selected .stickyleft {
+                    background: color-mix(in srgb, {{ theme.primary_600|default:"#E54F38" }} 12%, #2e2e2e) !important;
+                }
+                body.dark .highlight-selected .stickyleft-second,
+                body.dark .highlight-selected .stickyright {
+                    background: color-mix(in srgb, {{ theme.primary_600|default:"#E54F38" }} 12%, #444444) !important;
+                }
+                /* Some rows (e.g. cancelled leave requests, see
+                   is_attendance_request_cancelled in leave/models.py) set an
+                   inline tr[style="background-color: lightgrey"] instead of a
+                   class. Sticky columns' own opaque background-color paints
+                   over that too, same issue as .highlight-selected above. */
+                tr[style*="background-color: lightgrey"] .stickyleft,
+                tr[style*="background-color: lightgrey"] .stickyleft-second,
+                tr[style*="background-color: lightgrey"] .stickyright {
+                    background-color: lightgrey !important;
+                }
+                /* Same problem for the rgba(255, 166, 0, 0.158) row tint set
+                   inline by diff_cell() (Employee: rows you manage as reporting
+                   manager; Leave: rejected requests). Sticky cells need the
+                   tint mixed onto their own opaque base so it shows in every
+                   column while still masking content scrolled underneath. */
+                tr[style*="background-color: rgba(255, 166, 0, 0.158)"] > td.stickyleft,
+                tr[style*="background-color: rgba(255, 166, 0, 0.158)"] > td.stickyleft-second,
+                tr[style*="background-color: rgba(255, 166, 0, 0.158)"] > td.stickyright {
+                    background-color: color-mix(in srgb, rgb(255, 166, 0) 15.8%, white);
+                }
+                body.dark tr[style*="background-color: rgba(255, 166, 0, 0.158)"] > td.stickyleft {
+                    background-color: color-mix(in srgb, rgb(255, 166, 0) 15.8%, #2e2e2e);
+                }
+                body.dark tr[style*="background-color: rgba(255, 166, 0, 0.158)"] > td.stickyleft-second,
+                body.dark tr[style*="background-color: rgba(255, 166, 0, 0.158)"] > td.stickyright {
+                    background-color: color-mix(in srgb, rgb(255, 166, 0) 15.8%, #444444);
                 }
                 input[type="checkbox"].custom-checkbox:checked {
                     background-color: {{ theme.primary_600|default:"#E54F38" }} !important;
@@ -375,5 +427,6 @@
                 if (b) b.click();
             });
         </script>
+        {% include "base/telemetry/banners.html" %}
     </body>
 </html>

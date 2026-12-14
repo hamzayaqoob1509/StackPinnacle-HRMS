@@ -154,6 +154,14 @@ def ldap_accessibility(request, submenu, user_perms, *args, **kwargs):
     )
 
 
+def microsoft_sso_accessibility(request, submenu, user_perms, *args, **kwargs):
+    return apps.is_installed("horilla_sso") and request.user.is_superuser
+
+
+def google_sso_accessibility(request, submenu, user_perms, *args, **kwargs):
+    return apps.is_installed("horilla_sso") and request.user.is_superuser
+
+
 def google_meet_accessibility(request, submenu, user_perms, *args, **kwargs):
     return apps.is_installed("horilla_meet") and request.user.has_perm(
         "horilla_meet.view_googlecloudcredential"
@@ -201,7 +209,7 @@ class GeneralSettings:
                 },
                 {
                     "text": _("Badge ID Prefix"),
-                    "description": _("Prefix added to employee badge IDs e.g. EMP0001"),
+                    "description": _("Prefix added to employee Badge IDs e.g. EMP0001"),
                     "anchor": "setting-badge-id-prefix",
                 },
                 {
@@ -675,6 +683,62 @@ class IntegrationsSettings:
             ],
         },
         {
+            "label": _("Microsoft Sign-In"),
+            "url": reverse_lazy("microsoft-sso-settings"),
+            "accessibility": microsoft_sso_accessibility,
+            "search_entries": [
+                {
+                    "text": _("Microsoft Sign-In"),
+                    "description": _(
+                        "Let employees sign in with their Microsoft account"
+                    ),
+                },
+                {
+                    "text": _("Microsoft SSO"),
+                    "description": _("Single sign-on with Microsoft Entra ID"),
+                },
+                {
+                    "text": _("Tenant ID"),
+                    "description": _("Microsoft directory (tenant) ID"),
+                },
+                {
+                    "text": _("Microsoft Client ID"),
+                    "description": _("Application (client) ID of the Azure app"),
+                },
+                {
+                    "text": _("Hide Password Sign-In"),
+                    "description": _("Show only the sign-in buttons on the login page"),
+                },
+            ],
+        },
+        {
+            "label": _("Google Sign-In"),
+            "url": reverse_lazy("google-sso-settings"),
+            "accessibility": google_sso_accessibility,
+            "search_entries": [
+                {
+                    "text": _("Google Sign-In"),
+                    "description": _(
+                        "Let employees sign in with their Google Workspace account"
+                    ),
+                },
+                {
+                    "text": _("Google SSO"),
+                    "description": _("Single sign-on with Google Workspace"),
+                },
+                {
+                    "text": _("Google Client ID"),
+                    "description": _(
+                        "Client ID of the OAuth client in Google Cloud Console"
+                    ),
+                },
+                {
+                    "text": _("Allowed Workspace Domains"),
+                    "description": _("Google Workspace domains that may sign in"),
+                },
+            ],
+        },
+        {
             "label": _("Google Meet"),
             "url": reverse_lazy("gmeet-setting"),
             "accessibility": google_meet_accessibility,
@@ -741,6 +805,61 @@ class IntegrationsSettings:
                 {
                     "text": _("Meta Phone Number ID"),
                     "description": _("WhatsApp Meta phone number identifier"),
+                },
+            ],
+        },
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 7. Master Data section
+# ---------------------------------------------------------------------------
+
+
+def master_import_accessibility(request, submenu, user_perms, *args, **kwargs):
+    user = request.user
+    return (
+        user.is_superuser
+        or user.has_perm("employee.add_employee")
+        or user.has_perm("leave.add_availableleave")
+        or user.has_perm("asset.add_assetassignment")
+        or user.has_perm("asset.add_asset")
+    )
+
+
+@settings_menu.register
+class MasterDataSettings:
+    title = _("Master Data")
+    order = 12
+    condition = lambda self, request: apps.is_installed("master_import")
+    items = [
+        {
+            "label": _("Import Data"),
+            "url": reverse_lazy("master-import"),
+            "accessibility": master_import_accessibility,
+            "search_entries": [
+                {
+                    "text": _("Import Data"),
+                    "description": _(
+                        "Bring employees into Horilla from a CSV or Excel file"
+                    ),
+                },
+                {
+                    "text": _("Update Existing Employees"),
+                    "description": _("Change many employees at once from a sheet"),
+                },
+            ],
+        },
+        {
+            "label": _("Import History"),
+            "url": reverse_lazy("master-import-history"),
+            "accessibility": master_import_accessibility,
+            "search_entries": [
+                {
+                    "text": _("Import History"),
+                    "description": _(
+                        "Every file brought in through Master Data Import"
+                    ),
                 },
             ],
         },

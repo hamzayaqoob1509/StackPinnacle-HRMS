@@ -16,6 +16,7 @@ from django.conf import settings
 from django.contrib.auth.context_processors import PermWrapper
 from django.db.models import Model, QuerySet
 from django.db.models.utils import AltersData
+from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 from django.utils.safestring import mark_safe
 from django.utils.translation import gettext_lazy as _
@@ -51,6 +52,15 @@ time_format_mapping = {
 
 @register.filter(name="selected_format")
 def selected_format(date, company: object = None) -> str:
+    if isinstance(date, datetime.datetime):
+        if timezone.is_aware(date):
+            date = timezone.localtime(date)
+        date_format = getattr(company, "date_format", None) or "MMM. D, YYYY"
+        time_format = getattr(company, "time_format", None) or "hh:mm A"
+        return date.strftime(
+            f"{date_format_mapping.get(date_format, '%b. %d, %Y')} "
+            f"{time_format_mapping.get(time_format, '%I:%M %p')}"
+        )
     if not isinstance(date, (datetime.date, datetime.time)):
         try:
             date = datetime.datetime.fromisoformat(date)
@@ -73,10 +83,13 @@ def cell_tooltip(value) -> str:
     Tooltip text for a list-table cell: plain text collapsed to single spaces.
     Cells rendering interactive widgets get no tooltip — stripping their tags
     would concatenate hidden text (e.g. every option of a select).
+    A cell carrying a data-no-tooltip attribute opts out of the tooltip too.
     """
     from django.utils.html import strip_tags
 
     text = str(value)
+    if "data-no-tooltip" in text:
+        return ""
     if re.search(r"<\s*(select|input|textarea|button|form)\b", text, re.IGNORECASE):
         return ""
     # strip_tags removes tag markup but not the text content of <style>/<script>
@@ -96,6 +109,8 @@ def getattribute(value, attr: str):
     Gets an attribute of an object dynamically from a string name
     """
     result = ""
+    if not attr:
+        return result
     attrs = attr.split("__")
     for attr in attrs:
         if isinstance(
@@ -186,6 +201,9 @@ def employee_profile_url(obj):
     from django.urls import NoReverseMatch, reverse
 
     from employee.models import Employee
+
+    if getattr(obj, "disable_employee_profile_link", False):
+        return ""
 
     employee = obj if isinstance(obj, Employee) else getattr(obj, "employee_id", None)
     if isinstance(employee, Employee):
@@ -290,6 +308,34 @@ def id_list_json(queryset):
         return "[]"
 
 
+@register.filter("node_ids_json")
+def node_ids_json(node):
+    """
+    JSON-encode the pks of every record under a nested group-by node (all of
+    its leaf groups, every page of each), for the group header's select-all
+    checkbox.
+    """
+    ids = []
+
+    def collect(n):
+        if n.get("children"):
+            for child in n["children"]:
+                collect(child)
+        elif n.get("list") is not None:
+            all_pks = getattr(n["list"], "all_pks", None)
+            if all_pks is not None:
+                ids.extend(all_pks)
+            else:
+                for obj in n["list"].paginator.object_list:
+                    ids.append(obj.pk)
+
+    try:
+        collect(node)
+    except (AttributeError, TypeError):
+        return "[]"
+    return mark_safe(json.dumps(ids))
+
+
 @register.filter("get_id")
 def get_id(string: str):
     """
@@ -373,4 +419,26 @@ def elided_page_range(page):
         for p in page.paginator.get_elided_page_range(
             page.number, on_each_side=1, on_ends=1
         )
+    ]
+
+
+@register.filter(name="with_dot")
+def with_dot(row_status_indications):
+    """
+    Splits a row_status_indications list (see quick_actions.html) into the
+    entries that carry a real status-dot class -- e.g. "approved--dot" --
+    kept as individually visible pills. Pairs with without_dot below, which
+    are instead collapsed into a single "Quick Date"-style dropdown so a
+    long list of plain action buttons (no color to scan for) doesn't blow
+    out the toolbar's width the way a row of status dots earns.
+    """
+    # Views that define no status indications (e.g. a kanban with none) pass None.
+    return [indication for indication in row_status_indications or [] if indication[0]]
+
+
+@register.filter(name="without_dot")
+def without_dot(row_status_indications):
+    """See with_dot above."""
+    return [
+        indication for indication in row_status_indications or [] if not indication[0]
     ]

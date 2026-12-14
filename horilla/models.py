@@ -136,7 +136,7 @@ class HorillaModel(models.Model, metaclass=HorillaModelBase):
     )
     horilla_history = AuditlogHistoryField()
     objects = models.Manager()
-    is_active = models.BooleanField(default=True, verbose_name=_("Is Active"))
+    is_active = models.BooleanField(default=True, verbose_name=_("Active"))
 
     @property
     def get_created_at_date(self):
@@ -210,6 +210,29 @@ class HorillaModel(models.Model, metaclass=HorillaModelBase):
                     errors[field.name] = ValidationError(
                         _("Potential XSS content detected.")
                     )
+
+        # Run each field's own validators too (validators=[...]); skipping them
+        # left every model-level validator inert.
+        #
+        # Only validators, and only on values that were given. Whether a field
+        # is required is for a form to say, and the allowed values of a field
+        # are not always its model `choices`: code creates incomplete rows on
+        # purpose (the global attendance setting and the default payroll
+        # settings have no company, `Company(company=...)` is saved without an
+        # icon in nearly every test), and `resolution` takes values such as
+        # "split:P+UL" that are not in its choices. Django's full pass reported
+        # all of these, which made the login page of a fresh install answer 500
+        # and left the demo seed without a company.
+        for field in self._meta.concrete_fields:
+            if field.name in total_exclude or not field.validators:
+                continue
+            value = getattr(self, field.attname, None)
+            if value in field.empty_values:
+                continue
+            try:
+                field.run_validators(field.to_python(value))
+            except ValidationError as e:
+                errors[field.name] = e
 
         if errors:
             raise ValidationError(errors)

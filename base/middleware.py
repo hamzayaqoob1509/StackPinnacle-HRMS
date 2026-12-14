@@ -15,9 +15,15 @@ from django.shortcuts import redirect
 from django.utils.translation import gettext_lazy as _
 
 from base.backends import ConfiguredEmailBackend
-from base.context_processors import AllCompany, AllMyCompanies
+from base.context_processors import AllCompany, AllMyCompanies, company_icon_url
 from base.horilla_company_manager import HorillaCompanyManager
-from base.models import Company, ShiftRequest, WorkTypeRequest
+from base.methods import get_session_company
+from base.models import (
+    Company,
+    ForcePasswordChangeSetting,
+    ShiftRequest,
+    WorkTypeRequest,
+)
 from employee.models import (
     DisciplinaryAction,
     Employee,
@@ -270,7 +276,7 @@ class CompanyMiddleware:
             request.session["selected_company"] = str(company_id.id)
             request.session["selected_company_instance"] = {
                 "company": company_id.company,
-                "icon": company_id.icon.url,
+                "icon": company_icon_url(company_id),
                 "text": text,
                 "id": company_id.id,
             }
@@ -428,12 +434,29 @@ class ForcePasswordChangeMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
-        excluded_paths = ["/change-password", "/login", "/logout"]
+        excluded_paths = [
+            "/change-password",
+            "/login",
+            "/logout",
+            "/login/microsoft",
+            "/login/microsoft/callback",
+            "/login/google",
+            "/login/google/callback",
+        ]
         if request.path.rstrip("/") in excluded_paths:
+            return self.get_response(request)
+
+        if request.path.startswith(("/jsi18n/", "/media/")):
             return self.get_response(request)
 
         if hasattr(request, "user") and request.user.is_authenticated:
             if getattr(request.user, "is_new_employee", True):
+                force_setting = ForcePasswordChangeSetting.objects.filter(
+                    company_id=get_session_company(request)
+                ).first()
+                if force_setting is not None and not force_setting.is_enabled:
+                    return self.get_response(request)
+
                 # HTMX sub-requests that originate from the change-password page
                 # (e.g. the notification button's hx-trigger="load") must be allowed
                 # through. Without this, the middleware redirects those sub-requests
@@ -479,6 +502,10 @@ class TwoFactorAuthMiddleware:
             "/logout",
             "/two-factor",
             "/send-otp",
+            "/login/microsoft",
+            "/login/microsoft/callback",
+            "/login/google",
+            "/login/google/callback",
         ]
 
         if request.path.rstrip("/") in excluded_paths:

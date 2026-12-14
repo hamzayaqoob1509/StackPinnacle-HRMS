@@ -35,6 +35,7 @@ SIDEBAR_DEMO_MODELS: tuple[tuple[str, str], ...] = (
     ("employee_handbook", "HandbookDocument"),
     ("helpdesk", "Ticket"),
     ("report", "ReportTemplate"),
+    ("surveys", "Survey"),
     ("base", "ShiftRequest"),
     ("base", "WorkTypeRequest"),
     ("base", "Holidays"),

@@ -32,9 +32,12 @@ class DefaultHorillaMailBackend(EmailBackend):
         timeout=None,
         ssl_keyfile=None,
         ssl_certfile=None,
+        configuration=None,
         **kwargs,
     ):
-        self.configuration = self.get_dynamic_email_config()
+        # configuration: a DynamicEmailConfiguration to connect with instead
+        # of the signed-in user's company (or primary) one, e.g. to test it.
+        self.configuration = configuration or self.get_dynamic_email_config()
         ssl_keyfile = (
             getattr(self.configuration, "ssl_keyfile", None)
             if self.configuration
@@ -80,16 +83,23 @@ class DefaultHorillaMailBackend(EmailBackend):
 
             user_id = ""
             if request:
-                if (
-                    configuration.use_dynamic_display_name
-                    and request.user.is_authenticated
-                ):
-                    display_email_name = f"{request.user.employee_get.get_full_name()} <{request.user.employee_get.get_email()}>"
+                # An employee without an email keeps the configured sender
+                user_email = (
+                    request.user.employee_get.get_email()
+                    if request.user.is_authenticated
+                    else None
+                )
+                if configuration.use_dynamic_display_name and user_email:
+                    display_email_name = (
+                        f"{request.user.employee_get.get_full_name()} <{user_email}>"
+                    )
                 if request.user.is_authenticated:
                     user_id = request.user.pk
-                    reply_to = [
-                        f"{request.user.employee_get.get_full_name()} <{request.user.employee_get.get_email()}>",
-                    ]
+                    reply_to = None
+                    if user_email:
+                        reply_to = [
+                            f"{request.user.employee_get.get_full_name()} <{user_email}>",
+                        ]
                     cache.set(f"reply_to{request.user.pk}", reply_to)
 
             cache.set(f"dynamic_display_name{user_id}", display_email_name)
@@ -205,15 +215,17 @@ class ConfiguredEmailBackend(BACKEND_CLASS):
                 or message.from_email
                 or getattr(settings, "DEFAULT_FROM_EMAIL", "")
             )
-            email_log = EmailLog(
-                subject=message.subject,
-                from_email=from_email,
-                to=message.to,
-                body=redact_credential_body(message.subject, message.body),
-                status="sent" if response else "failed",
-                company_id=get_current_company(),
-            )
-            email_log.save()
+            # One row per recipient: EmailLog.to holds a single address, and
+            # message.to is always a list, even for one recipient.
+            for recipient in message.to:
+                EmailLog.objects.create(
+                    subject=message.subject,
+                    from_email=from_email,
+                    to=recipient,
+                    body=redact_credential_body(message.subject, message.body),
+                    status="sent" if response else "failed",
+                    company_id=get_current_company(),
+                )
         return response
 
 

@@ -2,21 +2,37 @@
 horilla_views/urls.py
 """
 
-from django.urls import path
+from django.urls import path, re_path
 
 from horilla_views import views
 from horilla_views.generic.cbv import history
 from horilla_views.generic.cbv.views import (
+    LIST_ROUTE_HANDLERS,
     HorillaListView,
     ReloadMessages,
     dispatch_profile_tab,
+    list_view_route,
 )
 
-urlpatterns = [
+# The bulk update and import requests of every list view. The token holds a ":", which
+# the older per-session routes of classes without a dotted name never do, so the two
+# kinds of path do not overlap.
+list_view_routes = [
+    re_path(
+        rf"^{prefix}-(?P<token>[\w.-]+:[\w.:-]+)/$",
+        list_view_route,
+        {"handler": handler},
+        name=f"list-view-{prefix}",
+    )
+    for prefix, handler in LIST_ROUTE_HANDLERS.items()
+]
+
+urlpatterns = list_view_routes + [
     path("toggle-columns/", views.ToggleColumn.as_view(), name="toggle-columns"),
     path("active-tab/", views.ActiveTab.as_view(), name="active-tab"),
     path("active-group/", views.ActiveGroup.as_view(), name="cbv-active-group"),
     path("reload-field/", views.ReloadField.as_view(), name="reload-field"),
+    path("existing-ids/", views.existing_ids, name="hlv-existing-ids"),
     path("reload-messages/", ReloadMessages.as_view(), name="reload-messages"),
     path("saved-filter/", views.SavedFilter.as_view(), name="saved-filter"),
     path(

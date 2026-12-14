@@ -14,8 +14,10 @@ provide the main entry points for interacting with the application's functionali
 import logging
 import uuid
 
-from horilla.http.response import HorillaRedirect
+from base.import_template_data import import_template_frame, write_import_xlsx
+from horilla.http.response import HorillaRedirect, with_bulk_result
 from horilla.methods import remove_dynamic_url
+from horilla.posted_ids import posted_ids
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +26,7 @@ import contextlib
 import io
 import json
 import os
+import threading
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
@@ -33,7 +36,7 @@ from django.conf import settings
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.core.validators import validate_ipv46_address
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import ProtectedError
 from django.forms import ValidationError
 from django.http import HttpResponse, HttpResponseBadRequest, JsonResponse
@@ -134,19 +137,21 @@ from notifications.signals import notify
 
 def attendance_validate(attendance):
     """
-    This method is is used to check condition for at work in AttendanceValidationCondition
-    model instance it return true if at work is smaller than condition
-    args:
-        attendance : attendance object
+    Return True when the at work lies within the auto validate range of the attendance shift's condition.
     """
 
-    conditions = AttendanceValidationCondition.objects.all()
-    # Set the default condition for 'at work' to 9:00 AM
-    condition_for_at_work = strtime_seconds("09:00")
-    if conditions.exists():
-        condition_for_at_work = strtime_seconds(conditions[0].validation_at_work)
+    condition = AttendanceValidationCondition.for_shift(attendance.shift_id)
+    minimum_at_work = 0
+    maximum_at_work = strtime_seconds("09:00")
+    if condition is not None:
+        minimum_at_work = strtime_seconds(
+            condition.minimum_at_work_to_validate or "00:00"
+        )
+        maximum_at_work = strtime_seconds(condition.validation_at_work)
     at_work = strtime_seconds(attendance.attendance_worked_hour)
-    return condition_for_at_work >= at_work
+    return at_work <= maximum_at_work and (
+        minimum_at_work == 0 or at_work >= minimum_at_work
+    )
 
 
 @login_required
@@ -247,22 +252,10 @@ def attendance_excel(_request):
         HttpResponse: An HTTP response containing an empty Excel template with predefined columns.
     """
     try:
-        columns = [
-            "Badge ID",
-            "Shift",
-            "Work type",
-            "Attendance date",
-            "Check-in date",
-            "Check-in",
-            "Check-out date",
-            "Check-out",
-            "Worked hour",
-            "Minimum hour",
-        ]
-        data_frame = pd.DataFrame(columns=columns)
+        data_frame = import_template_frame("attendance")
         response = HttpResponse(content_type="application/ms-excel")
         response["Content-Disposition"] = 'attachment; filename="my_excel_file.xlsx"'
-        data_frame.to_excel(response, index=False)
+        write_import_xlsx(data_frame, response)
         return response
     except Exception as exception:
         return HttpResponse(exception)
@@ -290,6 +283,31 @@ def attendance_import(request):
         data_frame = (
             pd.read_csv(file) if file_extension == "csv" else pd.read_excel(file)
         )
+        required_columns = [
+            "Badge ID",
+            "Shift",
+            "Work type",
+            "Attendance date",
+            "Check-in date",
+            "Check-in",
+            "Check-out date",
+            "Check-out",
+            "Worked hour",
+            "Minimum hour",
+        ]
+        missing_columns = [c for c in required_columns if c not in data_frame.columns]
+        if missing_columns:
+            message = _(
+                "These required headers are missing in the uploaded file: "
+            ) + ", ".join(missing_columns)
+            response = render(
+                request,
+                "attendance/attendance/import_error_alert.html",
+                {"error_message": message},
+            )
+            response["HX-Retarget"] = "#attendanceImportError"
+            response["HX-Reswap"] = "innerHTML"
+            return response
         attendance_dicts = data_frame.to_dict("records")
         attendance_import = process_attendance_data(attendance_dicts)
         path_info = None
@@ -308,7 +326,6 @@ def attendance_import(request):
 
 
 @login_required
-@hx_request_required
 def attendance_export(request):
     resolver_match = request.resolver_match
     if (
@@ -316,6 +333,11 @@ def attendance_export(request):
         and resolver_match.url_name
         and resolver_match.url_name == "attendance-info-export-form"
     ):
+        # Only the filter form is an htmx fragment. The export itself is a
+        # plain form GET (a file download, e.g. from the employee list's
+        # "Export Individual Data"), so it must not require HX-Request.
+        if "HTTP_HX_REQUEST" not in request.META:
+            return render(request, "405.html", status=405)
         return render(
             request,
             "attendance/attendance/export_filter.html",
@@ -532,7 +554,12 @@ def attendance_bulk_delete(request):
     """
     success_count = 0
     error_messages = []
-    ids = request.POST.getlist("ids", "[]")
+    # Repeated params or one JSON string; anything else is "nothing selected"
+    # rather than a ValueError from id__in.
+    ids = posted_ids(request.POST)
+    if not ids:
+        messages.error(request, _("No attendances selected."))
+        return JsonResponse({"message": "No attendances selected."}, status=400)
     attendances = Attendance.objects.filter(id__in=ids)
     employee_ids = attendances.values_list("employee_id", flat=True)
     overtimes = AttendanceOverTime.objects.filter(
@@ -1077,7 +1104,7 @@ def handle_activity_import_error(error_data):
     # Create an HTTP response with an Excel attachment
     response = HttpResponse(content_type="application/ms-excel")
     response["Content-Disposition"] = 'attachment; filename="ImportError.xlsx"'
-    data_frame.to_excel(response, index=False)
+    write_import_xlsx(data_frame, response)
 
     def get_activity_error_sheet(request):
         remove_dynamic_url(path_info)
@@ -1124,22 +1151,12 @@ def attendance_activity_import(request):
 @require_http_methods(["GET"])
 def attendance_activity_import_excel(request):
     if request.method == "GET":
-        data_frame = pd.DataFrame(
-            columns=[
-                "Badge ID",
-                "Employee",
-                "Attendance Date",
-                "In Date",
-                "Check In",
-                "Check Out",
-                "Out Date",
-            ]
-        )
+        data_frame = import_template_frame("attendance_activity")
         response = HttpResponse(
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
         response["Content-Disposition"] = 'attachment; filename="activity_excel.xlsx"'
-        data_frame.to_excel(response, index=False)
+        write_import_xlsx(data_frame, response)
         return response
 
 
@@ -1358,6 +1375,23 @@ def validation_condition_delete(request, obj_id):
     return redirect("/attendance/validation-condition-view")
 
 
+def _may_act_on_attendance(request, attendance):
+    """
+    True when the caller may validate or approve this attendance record.
+
+    ``manager_can_enter`` admits anyone who manages *any* employee, so a route
+    that acts on a client-named record must also check that the caller is the
+    reporting manager of that record's employee, unless they hold the
+    ``attendance.change_attendance`` permission.
+    """
+    user = request.user
+    return (
+        user.is_superuser
+        or user.has_perm("attendance.change_attendance")
+        or is_reportingmanger(request, attendance)
+    )
+
+
 @login_required
 @require_http_methods(["POST"])
 @manager_can_enter("attendance.change_attendance")
@@ -1374,7 +1408,9 @@ def validate_bulk_attendance(request):
     for obj_id in ids:
         try:
             attendance = Attendance.objects.get(id=obj_id)
-            if attendance.employee_id.id != request.user.employee_get.id:
+            if attendance.employee_id.id != request.user.employee_get.id and (
+                _may_act_on_attendance(request, attendance)
+            ):
                 filtered_ids.append(obj_id)
         except Attendance.DoesNotExist:
             error_messages.append(_("Attendance not found"))
@@ -1438,7 +1474,13 @@ def validate_bulk_attendance(request):
         else:
             messages.error(request, msg)
 
-    return JsonResponse({"message": "success"})
+    # Everything selected that wasn't validated (missing, own record, pending
+    # update request) counts as failed. The browser shows these counts in a
+    # result dialog instead of the toasts above.
+    failed = max(len(set(map(str, ids))) - validate_req_count, 0)
+    return with_bulk_result(
+        JsonResponse({"message": "success"}), validate_req_count, failed
+    )
 
 
 @login_required
@@ -1455,6 +1497,18 @@ def validate_this_attendance(request, obj_id):
             if attendance.employee_id.id == request.user.employee_get.id:
                 messages.error(request, _("You cannot validate your own attendance."))
                 return attendance_view_redirect(request)
+            # manager_can_enter admits anyone who manages *any* employee, so
+            # scope it here: without the permission the caller must be the
+            # reporting manager of this record's employee.
+            if not request.user.has_perm("attendance.change_attendance"):
+                work_info = getattr(attendance.employee_id, "employee_work_info", None)
+                manager_id = getattr(work_info, "reporting_manager_id_id", None)
+                if manager_id != request.user.employee_get.id:
+                    messages.error(
+                        request,
+                        _("You don't have permission to validate this attendance."),
+                    )
+                    return attendance_view_redirect(request)
         attendance.attendance_validated = True
         # Recalculate worked hours from attendance activities before validation
         # to ensure Hours Account reflects actual worked time.
@@ -1547,6 +1601,12 @@ def approve_overtime(request, obj_id):
             if attendance.employee_id.id == request.user.employee_get.id:
                 messages.error(request, _("You cannot approve your own overtime."))
                 return attendance_view_redirect(request)
+            if not _may_act_on_attendance(request, attendance):
+                messages.error(
+                    request,
+                    _("You don't have permission to approve this overtime."),
+                )
+                return attendance_view_redirect(request)
         attendance.attendance_overtime_approve = True
         attendance.save()
         urlencode = request.GET.urlencode()
@@ -1582,39 +1642,100 @@ def approve_bulk_overtime(request):
     This method is used to approve bulk of attendance
     """
     ids = json.loads(request.POST.get("ids", "[]"))
-    otapprove_ids = []
-    filtered_ids = []
-    for attendance_id in ids:
+    valid_ids = []
+    for raw_id in ids:
         try:
-            attendance = Attendance.objects.get(id=attendance_id)
-            if attendance.employee_id.employee_user_id != request.user:
-                filtered_ids.append(attendance_id)
-        except (Attendance.DoesNotExist, OverflowError, ValueError):
+            valid_ids.append(int(raw_id))
+        except (TypeError, ValueError, OverflowError):
             messages.error(request, _("Attendance not found"))
-    if request.user.is_superuser:
-        filtered_ids = ids
-    for attendance_id in filtered_ids:
-        try:
-            attendance = Attendance.objects.get(id=attendance_id)
-            attendance.attendance_overtime_approve = True
-            attendance.save()
+
+    # One query for the whole selection rather than one per id.
+    found = {
+        attendance.id: attendance
+        for attendance in Attendance.objects.filter(id__in=valid_ids).select_related(
+            "employee_id", "employee_id__employee_user_id"
+        )
+    }
+    for missing_id in set(valid_ids) - set(found):
+        messages.error(request, _("Attendance not found"))
+
+    candidates = []
+    for attendance in found.values():
+        # Superusers may approve their own overtime; everyone else may not.
+        if (
+            not request.user.is_superuser
+            and attendance.employee_id.employee_user_id == request.user
+        ):
+            continue
+        if not _may_act_on_attendance(request, attendance):
+            continue
+        candidates.append(attendance)
+
+    try:
+        otapprove_ids = Attendance.approve_overtime_bulk(candidates, request.user)
+    except Exception:
+        # Fall back to one-by-one so a single bad record can't stop the rest.
+        logger.exception("Bulk overtime approval failed, approving one by one")
+        otapprove_ids = []
+        # Re-read: the failed attempt had already flagged the in-memory rows.
+        fresh = Attendance.objects.filter(
+            id__in=[attendance.pk for attendance in candidates]
+        ).select_related("employee_id", "employee_id__employee_user_id")
+        for attendance in fresh:
+            if attendance.attendance_overtime_approve:
+                continue
+            try:
+                with transaction.atomic():
+                    attendance.attendance_overtime_approve = True
+                    attendance.save()
+            except Exception:
+                logger.exception(
+                    "Overtime approval failed for attendance %s", attendance.pk
+                )
+                continue
             otapprove_ids.append(attendance)
-            notify.send(
-                request.user.employee_get,
-                recipient=attendance.employee_id.employee_user_id,
-                verb=gettext_noop(
-                    "Overtime approved for %(attendance_date)s's attendance"
-                ),
-                verb_params={"attendance_date": str(attendance.attendance_date)},
-                redirect=reverse("attendance-overtime-view") + f"?id={attendance.id}",
-                icon="checkmark",
+
+    # Notifying each employee costs ~30ms apiece (and fails quietly when push
+    # isn't configured), so send them in the background rather than making the
+    # approver wait for hundreds of them.
+    if otapprove_ids:
+        sender = request.user.employee_get
+        notifications = [
+            (
+                attendance.employee_id.employee_user_id,
+                str(attendance.attendance_date),
+                reverse("attendance-overtime-view") + f"?id={attendance.id}",
             )
-        except (Attendance.DoesNotExist, OverflowError, ValueError):
-            messages.error(request, _("Attendance not found"))
+            for attendance in otapprove_ids
+        ]
+
+        def send_overtime_notifications():
+            try:
+                for recipient, attendance_date, redirect_url in notifications:
+                    with contextlib.suppress(Exception):
+                        notify.send(
+                            sender,
+                            recipient=recipient,
+                            verb=gettext_noop(
+                                "Overtime approved for %(attendance_date)s's attendance"
+                            ),
+                            verb_params={"attendance_date": attendance_date},
+                            redirect=redirect_url,
+                            icon="checkmark",
+                        )
+            finally:
+                connection.close()
+
+        threading.Thread(target=send_overtime_notifications, daemon=True).start()
     if otapprove_ids:
         messages.success(request, _(" {} Overtime approved".format(len(otapprove_ids))))
 
-    return JsonResponse({"message": "Success"})
+    # Selected but not approved (missing, own record, already approved) = failed.
+    # The browser shows these counts in a result dialog instead of the toasts.
+    failed = max(len(set(map(str, ids))) - len(otapprove_ids), 0)
+    return with_bulk_result(
+        JsonResponse({"message": "Success"}), len(otapprove_ids), failed
+    )
 
 
 @login_required
@@ -1755,6 +1876,63 @@ def update_fields_based_shift(request):
         request,
         "attendance/attendance/update_hx_form.html",
         {"request": request, "form": form},
+    )
+
+
+@login_required
+def get_shift_based_fields(request):
+    """
+    Return the shift driven attendance field values as JSON.
+    """
+    shift_id = request.GET.get("shift_id")
+    employee_ids = [emp_id for emp_id in request.GET.getlist("employee_id") if emp_id]
+    employee = (
+        Employee.objects.filter(id=employee_ids[0]).first()
+        if len(employee_ids) == 1
+        else None
+    )
+    attendance_date_str = request.GET.get("attendance_date")
+    attendance_date = (
+        datetime.strptime(attendance_date_str, "%Y-%m-%d").date()
+        if attendance_date_str
+        else datetime.today().date()
+    )
+    day = attendance_date.strftime("%A").lower()
+    schedule_today = (
+        EmployeeShiftSchedule.objects.filter(shift_id=shift_id, day__day=day).first()
+        if shift_id
+        else None
+    )
+
+    shift_start_time = schedule_today.start_time if schedule_today else ""
+    shift_end_time = schedule_today.end_time if schedule_today else ""
+    minimum_hour = schedule_today.minimum_working_hour if schedule_today else "00:00"
+
+    if schedule_today and shift_end_time < shift_start_time:
+        attendance_clock_out_date = attendance_date + timedelta(days=1)
+    else:
+        attendance_clock_out_date = attendance_date
+
+    if attendance_date == datetime.today().date():
+        shift_end_time = datetime.now().time()
+        worked_hour = "00:00"
+    else:
+        worked_hour = minimum_hour
+
+    minimum_hour = attendance_day_checking(str(attendance_date), minimum_hour, employee)
+    return JsonResponse(
+        {
+            "attendance_clock_in": (
+                shift_start_time.strftime("%H:%M") if shift_start_time else ""
+            ),
+            "attendance_clock_out": (
+                shift_end_time.strftime("%H:%M") if shift_end_time else ""
+            ),
+            "attendance_clock_in_date": attendance_date.strftime("%Y-%m-%d"),
+            "attendance_clock_out_date": attendance_clock_out_date.strftime("%Y-%m-%d"),
+            "attendance_worked_hour": worked_hour,
+            "minimum_hour": minimum_hour,
+        }
     )
 
 
@@ -2498,17 +2676,12 @@ def delete_comment_file(request):
 @login_required
 @manager_can_enter("attendance.view_attendance")
 def work_records(request):
-    today = date.today()
-    previous_data = request.GET.urlencode()
-    employee_filter_form = EmployeeFilter(request.GET)
-    context = {
-        "current_date": today,
-        "pd": previous_data,
-        "f": employee_filter_form,
-    }
-    return render(
-        request, "attendance/work_record/work_record_view.html", context=context
-    )
+    """
+    Deprecated: the Daily Work Status page. The Monthly Summary's Day-wise view shows the same
+    grid (and the last regularisation of each day), so this address now opens that. The page and
+    its template are kept, unlinked, until they are removed.
+    """
+    return redirect(f"{reverse('attendance-monthly-summary')}?view=daily")
 
 
 @login_required
@@ -2630,6 +2803,41 @@ def work_records_change_month(request):
         for emp in h.employees.all():
             specific_employee_holidays.setdefault(emp.pk, set()).add(h.start_date)
 
+    export_exclude_keys = {"month", "start_date", "end_date", "name_or_badge", "page"}
+    export_hidden_filter_params = [
+        (key, value)
+        for key, values in request.GET.lists()
+        if key not in export_exclude_keys
+        for value in values
+    ]
+
+    data_dict = parse_qs(previous_data)
+    get_key_instances(Employee, data_dict)
+    for key, values in list(data_dict.items()):
+        # The month field's own <input> lives inside the same <form> as the
+        # filter panel (see work_record_view.html) and that form's hx-get
+        # already has "?{{pd}}" (the previously applied query string) baked
+        # into its URL -- submitting it adds the input's own current value
+        # on top, so "month" (and nothing else, since it's the only field
+        # both inside this form and repeated into pd this way) ends up
+        # twice in request.GET with the same value. Harmless to the actual
+        # filtering, but duplicated the tag's displayed text.
+        deduped = list(dict.fromkeys(values))
+        # working_today is a tri-state Yes/No/Unknown select, not a
+        # multi-choice field -- unlike Employee/Department/... (which
+        # submit "" and get dropped by the `{% if values %}` check in
+        # filter_tags.html when untouched), an untouched tri-state still
+        # submits its "unknown" default, which isn't a filter the user
+        # actually applied.
+        if (
+            key == "working_today"
+            and deduped
+            and deduped[0].strip().lower() == "unknown"
+        ):
+            del data_dict[key]
+            continue
+        data_dict[key] = deduped
+
     context = {
         "current_month_dates_list": month_dates,
         "leave_dates": [
@@ -2641,6 +2849,8 @@ def work_records_change_month(request):
         "current_date": date.today(),
         "f": employee_filter_form,
         "month_str": month_str,
+        "export_hidden_filter_params": export_hidden_filter_params,
+        "filter_dict": data_dict,
     }
 
     return render(request, "attendance/work_record/work_record_list.html", context)
@@ -2666,7 +2876,7 @@ _FILTER_LABELS = {
     "employee_work_info__work_type_id": "Work Type",
     "working_today": "Currently Working",
     "employee_user_id__groups": "Groups",
-    "is_active": "Is Active",
+    "is_active": "Active",
     "employee_user_id__user_permissions": "Permissions",
 }
 
@@ -3276,10 +3486,11 @@ def enable_ip_restriction(request):
 @login_required
 def attendance_rule_settings_view(request):
     """
-    Merged "Attendance Rule" settings page that groups four attendance
+    Merged "Attendance Rule" settings page that groups the attendance
     settings under a single header: Track Late Come & Early Out, Check In/Out,
-    Biometric Attendance and IP Restriction. Each section reuses its existing
+    Biometric Attendance and Face Detection. Each section reuses its existing
     toggle endpoint; this view only gathers the current state of each.
+    IP Restriction and Geofencing have their own pages.
     """
     from base.models import BiometricAttendance
 
@@ -3294,8 +3505,6 @@ def attendance_rule_settings_view(request):
     show_company = len(attendance_general_settings) > 1
 
     biometric = BiometricAttendance.objects.filter(company_id=company).first()
-
-    allowed_ips = AttendanceAllowedIP.objects.filter(company_id=company).first()
 
     facedetection = None
     from django.apps import apps
@@ -3313,7 +3522,6 @@ def attendance_rule_settings_view(request):
             "attendance_general_settings": attendance_general_settings,
             "show_company": show_company,
             "biometric": biometric,
-            "allowed_ips": allowed_ips,
             "facedetection": facedetection,
         },
     )
@@ -3439,8 +3647,12 @@ def edit_allowed_ips(request):
                     messages.success(request, _("IP address updated successfully"))
                 return HorillaRedirect(request)
 
-    except (ValueError, IndexError):
+    except (TypeError, ValueError, IndexError):
+        # A missing id (int(None) is a TypeError), a non-number or one outside
+        # the list. There is no form to show, so go back to the list like
+        # delete_allowed_ips does.
         messages.error(request, _("Invalid ID provided."))
+        return redirect("allowed-ips")
 
     return render(
         request,

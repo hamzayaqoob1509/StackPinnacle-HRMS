@@ -60,7 +60,7 @@ class GeneratePayslipPeriodTests(TestCase):
 
     @patch(f"{VIEWS}.notify.send")
     @patch(f"{VIEWS}.save_payslip", return_value=SimpleNamespace(id=1))
-    @patch(f"{VIEWS}.calculate_employer_contribution")
+    @patch("payroll.methods.methods.calculate_employer_contribution")
     @patch(f"{VIEWS}.apply_previous_period_leave_adjustment")
     @patch(f"{VIEWS}.attendance_summaries", return_value={})
     @patch(f"{VIEWS}.payroll_calculation", side_effect=_fake_payslip)

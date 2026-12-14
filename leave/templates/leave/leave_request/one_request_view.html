@@ -172,8 +172,7 @@
         {% if leave_request.attachment %}
             <a href="{{leave_request.attachment.url}}" target="_blank" class="oh-timeoff-modal__download-link">
                 <ion-icon class="me-1" name="download-outline"></ion-icon>
-                <span class="oh-timeoff-modal__download-link-text"></span>
-                {% trans "View attachment" %}
+                <span class="oh-timeoff-modal__download-link-text">{% trans "View attachment" %}</span>
             </a>
         {% endif %}
     </div>
@@ -224,7 +223,7 @@
                         hx-target="#objectCreateModalTarget"
                         hx-get="{% url 'leave-cut-penalty' leave_request.id %}"
                         type="submit"
-                        class="oh-btn oh-btn--info w-100"
+                        class="oh-btn oh-btn--warning w-100"
                         title="{% trans 'Penalty' %}"
                     >
                         <ion-icon

@@ -2,18 +2,19 @@
 horilla/generic/views.py
 """
 
-import io
 import json
 import logging
+import re
 import traceback
+from importlib import import_module
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
 import pandas as pd
 from auditlog.registry import auditlog
-from bs4 import BeautifulSoup
 from django import forms
 from django.contrib import messages
+from django.core import signing
 from django.core.cache import cache as CACHE
 from django.core.exceptions import FieldDoesNotExist
 from django.db import transaction
@@ -23,10 +24,10 @@ from django.http import Http404, HttpRequest, HttpResponse, JsonResponse, QueryD
 from django.shortcuts import redirect, render
 from django.template.loader import render_to_string
 from django.urls import resolve, reverse
+from django.utils import translation
 from django.utils.decorators import method_decorator
 from django.utils.translation import gettext_lazy as _
 from django.views.generic import DetailView, FormView, ListView, TemplateView
-from xhtml2pdf import pisa
 
 from base.methods import (
     closest_numbers,
@@ -34,6 +35,7 @@ from base.methods import (
     get_key_instances,
     get_pagination,
     has_export_access,
+    humanize_filter_tags,
 )
 
 # from horilla.http import HorillaRedirect
@@ -46,19 +48,26 @@ from horilla.nested_group_by import nested_group_by_queryset
 from horilla.signals import post_generic_import, pre_generic_import
 from horilla_views import models
 from horilla_views.cbv_methods import (  # update_initial_cache,
+    SESSION_CACHE_TIMEOUT,
+    WEEK,
+    apply_default_saved_filter,
     assign_related,
+    dedupe_single_value_params,
     export_xlsx,
     generate_import_excel,
+    get_quick_date_filters,
     get_short_uuid,
     get_verbose_name_from_field_path,
     hx_request_required,
     login_required,
+    nested_group_by_cache_key,
     paginator_qry,
     saved_filter_cache_key,
     saved_filter_path_query,
     sortby,
     split_by_import_reference,
     structured,
+    unauthenticated_response,
     update_saved_filter_cache,
 )
 from horilla_views.forms import DynamicBulkUpdateForm, ToggleColumnForm
@@ -98,6 +107,91 @@ def register_dynamic_url(route: str, view, name: str = None) -> None:
         urlpatterns.append(path(route, view))
 
 
+# Every list view class by dotted name, filled as the classes are defined, so any worker
+# can find the class that drew a page (see HorillaListView.route_token).
+LIST_VIEW_REGISTRY: dict = {}
+_LIST_ROUTE_SALT = "horilla_views.list-view-route"
+# Handler of each fixed route, by the prefix of its path.
+LIST_ROUTE_HANDLERS = {
+    "get-bulk-update": "serve_bulk_form",
+    "post-bulk-update": "handle_bulk_submission",
+    "get-import-sheet": "serve_import_sheet",
+    "post-import-sheet": "import_records",
+}
+
+
+class _RouteJSON:
+    """Compact JSON for the route token; values JSON cannot hold (UUIDs) become strings."""
+
+    @staticmethod
+    def dumps(obj):
+        return json.dumps(obj, separators=(",", ":"), default=str).encode()
+
+    @staticmethod
+    def loads(data):
+        return json.loads(data)
+
+
+def list_view_key(view_class) -> str:
+    """The dotted name a list view class is found by."""
+    return f"{view_class.__module__}.{view_class.__qualname__}"
+
+
+def find_list_view(key: str):
+    """The list view class named ``key``, loading its module first if this worker has not."""
+    view_class = LIST_VIEW_REGISTRY.get(key)
+    parts = key.split(".")
+    for end in range(len(parts) - 1, 0, -1):
+        if view_class is not None:
+            break
+        try:
+            import_module(".".join(parts[:end]))
+        except ImportError:
+            continue
+        view_class = LIST_VIEW_REGISTRY.get(key)
+    return view_class
+
+
+def list_view_route(request, handler: str, token: str):
+    """
+    Serve a list view's bulk update or import request on whichever worker receives it.
+
+    The token (signed when the page was drawn) names the view class and the state the
+    page was drawn with, so the view is rebuilt here instead of being looked up in
+    memory that only the drawing worker has.
+    """
+    if not request.user.is_authenticated:
+        return unauthenticated_response(request)
+    try:
+        state = signing.loads(token, salt=_LIST_ROUTE_SALT, serializer=_RouteJSON)
+        view_class = find_list_view(state["view"])
+    except (signing.BadSignature, KeyError, TypeError):
+        raise Http404
+    if view_class is None:
+        raise Http404
+    view = view_class()
+    view.request = request
+    view.args = ()
+    view.kwargs = state.get("kwargs") or {}
+    view.view_id = state["id"]
+    view.selected_instances_key_id = state["selected"]
+    view.post_bulk_path = f"post-bulk-update-{token}/"
+    return getattr(view, handler)(request)
+
+
+# Quick Date menu of list and card views. "This Week" and "Last Week" are
+# calendar weeks (cbv_methods.week_start); the 7-day ranges include today.
+QUICK_DATE_RANGES = [
+    (_("Yesterday"), -1, None),
+    (_("Today"), 0, None),
+    (_("Tomorrow"), 1, None),
+    (_("This Week"), WEEK, 0),
+    (_("Last Week"), WEEK, -1),
+    (_("Last 7 Days"), -6, 0),
+    (_("Next 7 Days"), 0, 6),
+]
+
+
 @method_decorator(hx_request_required, name="dispatch")
 class HorillaListView(ListView):
     """
@@ -107,52 +201,25 @@ class HorillaListView(ListView):
     filter_class: FilterSet = None
 
     view_id: str = """"""
-
-    export_file_name: str = "quick_export"
-    export_formats: list = [
-        ("xlsx", "Excel"),
-        ("csv", "CSV"),
-        ("pdf", "PDF"),
-    ]
-
     template_name: str = "generic/horilla_list_table.html"
     context_object_name = "queryset"
+    verbose_name: str = ""
+
+    # --- Columns & row rendering ---
     # column = [("Verbose Name","field_name","avatar_mapping")], opt: avatar_mapping
     columns: list = []
     export_columns = []
     default_columns: list = []
     # Optional {column_key: label} override for the columns show/hide panel,
     toggle_labels: dict = {}
-    search_url: str = ""
-    bulk_select_option: bool = True
-    # Opt-out for a view instance that's one of several sharing a single
-    # header rendered elsewhere on the page (e.g. one list per accordion
-    # panel) -- defaults on everywhere else, so no existing page is affected
-    # unless it explicitly sets this to False.
-    show_header: bool = True
-    filter_selected: bool = True
-    quick_export: bool = True
-    bulk_update: bool = True
-    import_fields: list = []
-    import_file_name: str = "Quick Import"
-    update_reference: str = "pk"
-    import_related_model_column_mapping: dict = {}
-    primary_key_mapping: dict = {}
-    import_related_column_export_mapping: dict = {}
-    reverse_model_relation_to_base_model: dict = {}
-    fk_mapping: dict = {}
-    import_help: dict = {}
-    fk_o2o_field_in_base_model: list = []
-    individual_update: bool = False
-    o2o_related_name_mapping: dict = {}
-    # Mirrors HorillaNavView.nested_group_by_fields;
-    # List and Nav render separately but share this field for the "Grouped by" breadcrumb dropdowns.
-    nested_group_by_fields: list = []
-
-    custom_empty_template: str = ""
-
+    show_toggle_form: bool = True
+    header_attrs: dict = {}
     # Model method name returning {column attribute: extra CSS classes} to shade individual row cells.
     cell_class_method: str = ""
+    row_attrs: str = """"""
+    row_status_class: str = """"""
+    row_status_indications: list = []
+    custom_empty_template: str = ""
 
     action_method: str = """"""
     """
@@ -173,35 +240,91 @@ class HorillaListView(ListView):
     ]
     """
     actions: list = []
-
-    # Path to a template rendered behind each accordion header's three-dot menu (generic/group_by_table.html);
-    # `group` is in scope. Leave "" to keep the header as-is.
-    accordian_action: str = ""
-
     option_method: str = ""
     options: list = []
-    row_attrs: str = """"""
-    row_status_class: str = """"""
-    row_status_indications: list = []
+    accordian_action: str = ""
 
+    # --- Sorting & grouping ---
     sortby_key: str = "sortby"
     sortby_mapping: list = []
+    nested_group_by_fields: list = []
+    group_by_template_name: str = ""
 
-    selected_instances_key_id: str = "selectedInstances"
-
+    # --- Filtering & search ---
+    search_url: str = ""
+    filter_selected: bool = True
     show_filter_tags: bool = True
-    show_toggle_form: bool = True
+    show_saved_filters: bool = True
+    show_quick_date_filters: bool = False
+    quick_date_ranges: list = QUICK_DATE_RANGES
+    quick_date_fields: tuple = ("", "", "")
     filter_keys_to_remove: list = []
+    # {field: value} pairs not shown as filter tags (still applied), e.g. a default
+    hidden_filter_tag_values: dict = {}
 
+    # --- Pagination ---
     records_per_page: int = 0
-    export_fields: list = []
-    verbose_name: str = ""
-    bulk_update_fields: list = []
-    bulk_template: str = "generic/bulk_form.html"
     records_count_in_tab: bool = True
+
+    # --- Selection & bulk actions ---
+    bulk_select_option: bool = True
+    selected_instances_key_id: str = "selectedInstances"
+    individual_update: bool = False
+    bulk_update: bool = True
+    bulk_update_fields: list = []
+    bulk_update_required_fields: list = []
+    bulk_template: str = "generic/bulk_form.html"
+
+    # --- Import ---
+    import_fields: list = []
+    import_file_name: str = "Quick Import"
+    update_reference: str = "pk"
+    import_related_model_column_mapping: dict = {}
+    primary_key_mapping: dict = {}
+    import_related_column_export_mapping: dict = {}
+    reverse_model_relation_to_base_model: dict = {}
+    fk_mapping: dict = {}
+    import_help: dict = {}
+    fk_o2o_field_in_base_model: list = []
+    o2o_related_name_mapping: dict = {}
+
+    # --- Export ---
+    quick_export: bool = True
+    export_file_name: str = "quick_export"
+    export_formats: list = [
+        ("xlsx", "Excel"),
+        ("csv", "CSV"),
+        ("pdf", "PDF"),
+    ]
+    export_fields: list = []
+
+    # --- Misc ---
+    show_header: bool = True
     history_tracking: bool = True
 
-    header_attrs: dict = {}
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # a class made inside a function has no name to find it by (and would pile up)
+        if "<locals>" not in cls.__qualname__:
+            LIST_VIEW_REGISTRY[list_view_key(cls)] = cls
+
+    def route_token(self):
+        """
+        Signed note of this page's view class and state, carried by its bulk update and
+        import links so any worker can serve them. None for a class that cannot be
+        found by name (one defined inside a function).
+        """
+        if LIST_VIEW_REGISTRY.get(list_view_key(type(self))) is not type(self):
+            return None
+        state = {
+            "view": list_view_key(type(self)),
+            "id": self.view_id,
+            "kwargs": dict(getattr(self, "kwargs", None) or {}),
+            "selected": self.selected_instances_key_id,
+        }
+        return signing.dumps(
+            state, salt=_LIST_ROUTE_SALT, serializer=_RouteJSON, compress=True
+        )
 
     @classmethod
     def as_view(cls, **initkwargs):
@@ -233,9 +356,17 @@ class HorillaListView(ListView):
         """
         return self.get(self, *args, **kwargs)
 
+    def dispatch(self, request, *args, **kwargs):
+        """
+        Answer the Select button's `?select_all=true` with the filtered ids as JSON.
+        """
+        if request.method == "GET" and request.GET.get("select_all") == "true":
+            return HttpResponse(self.select_all(), content_type="application/json")
+        return super().dispatch(request, *args, **kwargs)
+
     def get_queryset(self, queryset=None, filtered=False, *args, **kwargs):
-        if not self.queryset:
-            self.queryset = super().get_queryset() if not queryset else queryset
+        if self.queryset is None:
+            self.queryset = super().get_queryset() if queryset is None else queryset
             self._saved_filters = QueryDict("", mutable=True)
             if self.filter_class:
                 query_dict = self.request.GET
@@ -257,25 +388,15 @@ class HorillaListView(ListView):
                     self.request.session["hlv_selected_ids"] = selected_ids
                     self.request.session["prev_path"] = self.request.path
 
+                cached_filter = CACHE.get(saved_filter_cache_key(self.request))
                 if "filter_applied" in query_dict.keys() or "search" in query_dict:
                     update_saved_filter_cache(self.request, CACHE)
-                elif CACHE.get(saved_filter_cache_key(self.request)):
-                    query_dict = CACHE.get(saved_filter_cache_key(self.request))[
-                        "query_dict"
-                    ]
+                elif cached_filter:
+                    query_dict = cached_filter["query_dict"]
 
-                default_filter = models.SavedFilter.objects.filter(
-                    saved_filter_path_query(self.request),
-                    created_by=self.request.user,
-                    is_default=True,
-                ).first()
-                if not bool(query_dict) and default_filter:
-                    data = eval_validate(default_filter.filter)
-                    query_dict = QueryDict("", mutable=True)
-                    for key, value in data.items():
-                        query_dict[key] = value
-
-                    query_dict._mutable = False
+                query_dict = apply_default_saved_filter(
+                    self.request, query_dict, self.filter_class
+                )
                 self._saved_filters = query_dict
                 self.request.exclude_filter_form = True
                 if not filtered:
@@ -315,6 +436,11 @@ class HorillaListView(ListView):
         context["header_attrs"] = self.header_attrs
 
         context["show_filter_tags"] = self.show_filter_tags
+        context["show_quick_date_filters"] = self.show_quick_date_filters
+        if self.show_quick_date_filters:
+            context["quick_date_filters"] = get_quick_date_filters(
+                self.quick_date_ranges, self.quick_date_fields
+            )
         context["bulk_select_option"] = self.bulk_select_option
         context["show_header"] = self.show_header
         context["row_status_class"] = self.row_status_class
@@ -322,7 +448,7 @@ class HorillaListView(ListView):
         context["sortby_mapping"] = self.sortby_mapping
         context["selected_instances_key_id"] = self.selected_instances_key_id
         context["row_status_indications"] = self.row_status_indications
-        context["saved_filters"] = self._saved_filters
+        context["saved_filters"] = dedupe_single_value_params(self._saved_filters)
         context["quick_export"] = self.quick_export and has_export_access(
             self.request, self.model
         )
@@ -338,6 +464,8 @@ class HorillaListView(ListView):
         context["stored_filters"] = models.SavedFilter.objects.filter(
             saved_filter_path_query(self.request), created_by=self.request.user
         ).distinct()
+        if not self.show_saved_filters:
+            context["stored_filters"] = models.SavedFilter.objects.none()
 
         # Set default pagination if not set
         if not self.records_per_page:
@@ -361,7 +489,7 @@ class HorillaListView(ListView):
 
         # Add verbose names to fields if possible
         updated_column = []
-        get_field = self.model()._meta.get_field
+        get_field = self.model._meta.get_field
         for col in self.columns:
             if isinstance(col, str):
                 try:
@@ -383,7 +511,7 @@ class HorillaListView(ListView):
 
         hidden_fields = []
         existing_instance = None
-        if self.request:
+        if self.request and self.show_toggle_form:
             existing_instance = models.ToggleColumn.objects.filter(
                 user_id=self.request.user, path=self.request.path_info
             ).first()
@@ -437,8 +565,7 @@ class HorillaListView(ListView):
         context["toggle_form"] = self.toggle_form
         context["show_toggle_form"] = self.show_toggle_form
 
-        if self.bulk_select_option:
-            context["select_all_ids"] = self.select_all
+        context["model_label"] = self.model._meta.label_lower if self.model else ""
         if self._saved_filters.get("field"):
             active_group = models.ActiveGroup.objects.filter(
                 created_by=self.request.user,
@@ -455,10 +582,13 @@ class HorillaListView(ListView):
             data_dict = {
                 key: list(dict.fromkeys(values)) for key, values in data_dict.items()
             }
-            data_dict = get_key_instances(self.model, data_dict)
+            data_dict = get_key_instances(
+                self.model, data_dict, filter_class=self.filter_class
+            )
             remove_keys = set(
                 # nested_fields gets its own "Grouped by: X > Y" line instead of the generic filter-tag rendering.
-                ["filter_applied", "nav_url", "referrer", "nested_fields"]
+                # open_tab only controls which tab opens on load; it's not a real filter.
+                ["filter_applied", "nav_url", "referrer", "nested_fields", "open_tab"]
                 + self.filter_keys_to_remove
             )
 
@@ -467,7 +597,16 @@ class HorillaListView(ListView):
             for key in remove_keys:
                 data_dict.pop(key, None)
 
+            for key, hidden in self.hidden_filter_tag_values.items():
+                if data_dict.get(key) == [str(hidden)]:
+                    data_dict.pop(key)
+
+            data_dict, tag_labels, tag_extras = humanize_filter_tags(
+                data_dict, self.filter_class
+            )
             context["filter_dict"] = data_dict
+            context["filter_tag_labels"] = tag_labels
+            context["filter_tag_extras"] = tag_extras
             context["keys_to_remove"] = keys_to_remove
 
         request = self.request
@@ -488,20 +627,15 @@ class HorillaListView(ListView):
                 query_dict, queryset, self.sortby_key, is_first_sort=is_first_sort
             )
 
-        ordered_ids = []
-        try:
-            if not self._saved_filters.get("field"):
-                for instance in queryset:
-                    ordered_ids.append(str(instance.pk))
-        except Exception:
-            pass
-
-        # Only write to the session when changed, to avoid concurrent polls hitting SQLite "database is locked".
-        session_key = self.ordered_ids_key
-        if self.request.session.get(session_key) != ordered_ids:
-            self.request.session[session_key] = ordered_ids
-
-        nested_fields = [f for f in self._saved_filters.getlist("nested_fields") if f]
+        nested_fields = list(
+            dict.fromkeys(f for f in self._saved_filters.getlist("nested_fields") if f)
+        )
+        if nested_fields and request and request.session.session_key:
+            CACHE.set(
+                nested_group_by_cache_key(request.session.session_key, request.path),
+                nested_fields,
+                SESSION_CACHE_TIMEOUT,
+            )
         group_field = self._saved_filters.get("field")
         if isinstance(queryset, list) and (nested_fields or group_field):
             # sortby() returns a plain sorted list, but group-by needs a real QuerySet; rebuild one preserving this row order via Case/When.
@@ -519,6 +653,8 @@ class HorillaListView(ListView):
         if request and len(nested_fields) >= 1:
             self.template_name = "generic/nested_group_by_table.html"
             # Skip flat list pagination; the nested engine paginates top-level groupers itself.
+            # The toolbar's "Select (N)" still counts every record the filter matches.
+            context["grouped_select_total"] = queryset.count()
             context["queryset"] = queryset[:1]
             try:
                 context["nested_groups"] = nested_group_by_queryset(
@@ -529,13 +665,13 @@ class HorillaListView(ListView):
                     records_per_page=10,
                 )
                 context["nested_fields_active"] = HorillaNavView._resolve_field_labels(
-                    nested_fields, self.model, self.model()._meta.get_field
+                    nested_fields, self.model, self.model._meta.get_field
                 )
                 context["nested_group_by_fields"] = (
                     HorillaNavView._resolve_field_labels(
                         self.nested_group_by_fields,
                         self.model,
-                        self.model()._meta.get_field,
+                        self.model._meta.get_field,
                     )
                 )
             except Exception:
@@ -545,8 +681,11 @@ class HorillaListView(ListView):
                 )
         elif request and group_field:
             field = group_field
-            self.template_name = "generic/group_by_table.html"
+            self.template_name = (
+                self.group_by_template_name or "generic/group_by_table.html"
+            )
             # group_by paginates groupers itself; keep a tiny queryset so bulk-select chrome (`queryset|length`) still works.
+            context["grouped_select_total"] = queryset.count()
             context["queryset"] = queryset[:1]
             try:
                 context["groups"] = group_by_queryset(
@@ -566,6 +705,36 @@ class HorillaListView(ListView):
                 queryset, self._saved_filters.get("page"), self.records_per_page
             )
 
+        page_object_list = getattr(
+            context["queryset"], "object_list", context["queryset"]
+        )
+        grouped = context.get("nested_groups", context.get("groups"))
+        ordered_ids = []
+        try:
+            if grouped is not None:
+                pending = list(reversed(grouped.object_list))
+                while pending:
+                    group = pending.pop()
+                    if group.get("children"):
+                        pending.extend(reversed(group["children"]))
+                    elif group.get("list") is not None:
+                        ordered_ids.extend(
+                            str(instance.pk) for instance in group["list"].object_list
+                        )
+            elif hasattr(page_object_list, "values_list"):
+                ordered_ids = [
+                    str(pk) for pk in page_object_list.values_list("pk", flat=True)
+                ]
+            else:
+                ordered_ids = [str(instance.pk) for instance in page_object_list]
+        except Exception:
+            pass
+
+        # Only write to the session when changed, to avoid concurrent polls hitting SQLite "database is locked".
+        session_key = self.ordered_ids_key
+        if self.request.session.get(session_key) != ordered_ids:
+            self.request.session[session_key] = ordered_ids
+
         # CACHE.get(self.request.session.session_key + "cbv")[HorillaListView] = context
         self.export_path = (
             reverse("export-list", kwargs={"short_id": self.view_id})
@@ -573,31 +742,38 @@ class HorillaListView(ListView):
         )
         context["export_path"] = self.export_path
 
+        # Fixed routes serve these on any worker (see list_view_route); a class that cannot
+        # be found by name still gets a route kept in this worker's memory.
+        token = self.route_token()
         if self.import_fields:
-            get_import_sheet_path = (
-                f"get-import-sheet-{self.view_id}-{self.request.session.session_key}/"
-            )
-            post_import_sheet_path = (
-                f"post-import-sheet-{self.view_id}-{self.request.session.session_key}/"
-            )
-            register_dynamic_url(get_import_sheet_path, self.serve_import_sheet)
-            register_dynamic_url(post_import_sheet_path, self.import_records)
-
-            session_key = self.request.session.session_key
+            if token:
+                get_import_sheet_path = f"get-import-sheet-{token}/"
+                post_import_sheet_path = f"post-import-sheet-{token}/"
+            else:
+                session_key = self.request.session.session_key
+                get_import_sheet_path = (
+                    f"get-import-sheet-{self.view_id}-{session_key}/"
+                )
+                post_import_sheet_path = (
+                    f"post-import-sheet-{self.view_id}-{session_key}/"
+                )
+                register_dynamic_url(get_import_sheet_path, self.serve_import_sheet)
+                register_dynamic_url(post_import_sheet_path, self.import_records)
 
             context["get_import_sheet_path"] = get_import_sheet_path
             context["post_import_sheet_path"] = post_import_sheet_path
         context["import_fields"] = self.import_fields
         if self.bulk_update_fields and self.bulk_update_accessibility():
-            get_bulk_path = (
-                f"get-bulk-update-{self.view_id}-{self.request.session.session_key}/"
-            )
-            post_bulk_path = (
-                f"post-bulk-update-{self.view_id}-{self.request.session.session_key}/"
-            )
+            if token:
+                get_bulk_path = f"get-bulk-update-{token}/"
+                post_bulk_path = f"post-bulk-update-{token}/"
+            else:
+                session_key = self.request.session.session_key
+                get_bulk_path = f"get-bulk-update-{self.view_id}-{session_key}/"
+                post_bulk_path = f"post-bulk-update-{self.view_id}-{session_key}/"
+                register_dynamic_url(get_bulk_path, self.serve_bulk_form)
+                register_dynamic_url(post_bulk_path, self.handle_bulk_submission)
             self.post_bulk_path = post_bulk_path
-            register_dynamic_url(get_bulk_path, self.serve_bulk_form)
-            register_dynamic_url(post_bulk_path, self.handle_bulk_submission)
             context["bulk_update_fields"] = self.bulk_update_fields
             context["bulk_path"] = get_bulk_path
         context["export_formats"] = self.export_formats
@@ -646,12 +822,14 @@ class HorillaListView(ListView):
 
         instance_ids = request.POST.get("instance_ids", "[]")
         instance_ids = eval_validate(instance_ids)
+        reload_state = self.bulk_reload_state(instance_ids)
         form = DynamicBulkUpdateForm(
             request.POST,
             request.FILES,
             root_model=self.model,
             bulk_update_fields=self.bulk_update_fields,
             ids=instance_ids,
+            required_fields=self.bulk_update_required_fields,
         )
         if instance_ids and form.is_valid():
             form.save()
@@ -663,18 +841,45 @@ class HorillaListView(ListView):
                 <script id="{script_id}">
                     $("#{script_id}").closest(".oh-modal--show").removeClass("oh-modal--show");
                     $("#{self.selected_instances_key_id}").attr("data-ids", "[]");
-                    $(".reload-record").click()
+                    if (typeof clearSelectionsOnTabSwitch === "function") {{
+                        // Reset the checkboxes and Unselect/Update/Select buttons
+                        // now; the reload below only lands once the lists re-render.
+                        clearSelectionsOnTabSwitch("{self.view_id}");
+                    }}
+                    {self.bulk_reload_script(request, instance_ids, reload_state)}
                     $("#reloadMessagesButton").click()
                 </script>
                 """
             )
         if not instance_ids:
             messages.info(request, _("No records selected"))
+        # Same title as the form first opened with, and keep the selection.
+        form.verbose_name = form.verbose_name + f" ({len(instance_ids)} {_('Records')})"
         return render(
             request,
             self.bulk_template,
-            {"form": form, "post_bulk_path": self.post_bulk_path},
+            {
+                "form": form,
+                "post_bulk_path": self.post_bulk_path,
+                "instance_ids": instance_ids,
+            },
         )
+
+    def bulk_reload_state(self, instance_ids):
+        """
+        Snapshot taken before a bulk update is applied, handed to
+        bulk_reload_script afterwards. Override when the script needs to know
+        what the records looked like before they were changed.
+        """
+        return None
+
+    def bulk_reload_script(self, request, instance_ids, reload_state) -> str:
+        """
+        JS run once a bulk update is saved, to refresh what is on screen.
+        Reloads every list on the page by default; override to reload only
+        the lists the update touched when reloading them all is costly.
+        """
+        return '$(".reload-record").click()'
 
     def get_bulk_form(self):
         """
@@ -682,7 +887,9 @@ class HorillaListView(ListView):
         """
         # Bulk update feature
         return DynamicBulkUpdateForm(
-            root_model=self.model, bulk_update_fields=self.bulk_update_fields
+            root_model=self.model,
+            bulk_update_fields=self.bulk_update_fields,
+            required_fields=self.bulk_update_required_fields,
         )
 
     def serve_import_sheet(self, request, *args, **kwargs):
@@ -717,6 +924,7 @@ class HorillaListView(ListView):
         try:
             if not self.import_accessibility():
                 messages.info(request, _("You don't have permission"))
+                return HorillaFormView.HttpResponse()
             field_column_mapping = {
                 field: get_verbose_name_from_field_path(
                     self.model, field, self.import_related_model_column_mapping
@@ -1366,187 +1574,6 @@ class HorillaListView(ListView):
         """
         return json.dumps(list(self.get_queryset().values_list("id", flat=True)))
 
-    # def export_data(self, *args, **kwargs):
-    #     """
-    #     Export list view visible columns
-    #     """
-    #     from import_export import fields, resources
-
-    #     request = getattr(_thread_locals, "request", None)
-    #     ids = eval_validate(request.POST["ids"])
-    #     _columns = eval_validate(request.POST["columns"])
-    #     export_format = request.POST.get("format", "xlsx")
-    #     queryset = self.model.objects.filter(id__in=ids)
-
-    #     _model = self.model
-
-    #     class HorillaListViewResorce(resources.ModelResource):
-    #         """
-    #         Instant Resource class
-    #         """
-
-    #         id = fields.Field(column_name="ID")
-
-    #         class Meta:
-    #             """
-    #             Meta class for additional option
-    #             """
-
-    #             model = _model
-    #             fields = [field[1] for field in _columns]  # 773
-
-    #         def dehydrate_id(self, instance):
-    #             """
-    #             Dehydrate method for id field
-    #             """
-    #             return instance.pk
-
-    #         for field_tuple in _columns:
-    #             dynamic_fn_str = f"def dehydrate_{field_tuple[1]}(self, instance):return self.remove_extra_spaces(getattribute(instance, '{field_tuple[1]}'),{field_tuple})"
-    #             exec(dynamic_fn_str)
-    #             dynamic_fn = locals()[f"dehydrate_{field_tuple[1]}"]
-    #             locals()[field_tuple[1]] = fields.Field(column_name=field_tuple[0])
-
-    #         def remove_extra_spaces(self, text, field_tuple):
-    #             """
-    #             Clean the text:
-    #             - If it's a <select> element, extract the selected option's value.
-    #             - If it's an <input> or <textarea>, extract its 'value'.
-    #             - Otherwise, remove blank spaces, keep line breaks, and handle <li> tags.
-    #             """
-    #             soup = BeautifulSoup(str(text), "html.parser")
-
-    #             # Handle <select> tag
-    #             select_tag = soup.find("select")
-    #             if select_tag:
-    #                 selected_option = select_tag.find("option", selected=True)
-    #                 if selected_option:
-    #                     return selected_option["value"]
-    #                 else:
-    #                     first_option = select_tag.find("option")
-    #                     return first_option["value"] if first_option else ""
-
-    #             # Handle <input> tag
-    #             input_tag = soup.find("input")
-    #             if input_tag:
-    #                 return input_tag.get("value", "")
-
-    #             # Handle <textarea> tag
-    #             textarea_tag = soup.find("textarea")
-    #             if textarea_tag:
-    #                 return textarea_tag.text.strip()
-
-    #             # Default: clean normal text and <li> handling
-    #             for li in soup.find_all("li"):
-    #                 li.insert_before("\n")
-    #                 li.unwrap()
-
-    #             text = soup.get_text()
-    #             lines = text.splitlines()
-    #             non_blank_lines = [line.strip() for line in lines if line.strip()]
-    #             cleaned_text = "\n".join(non_blank_lines)
-    #             return cleaned_text
-
-    #     book_resource = HorillaListViewResorce()
-
-    #     # Export the data using the resource
-    #     dataset = book_resource.export(queryset)
-
-    #     # excel_data = dataset.export("xls")
-
-    #     # Set the response headers
-    #     # file_name = self.export_file_name
-    #     # if not file_name:
-    #     #     file_name = "quick_export"
-    #     # response = HttpResponse(excel_data, content_type="application/vnd.ms-excel")
-    #     # response["Content-Disposition"] = f'attachment; filename="{file_name}.xls"'
-    #     # return response
-    #     json_data = json.loads(dataset.export("json"))
-    #     merged = []
-
-    #     for item in _columns:
-    #         # Check if item has exactly 2 elements
-    #         if len(item) == 2:
-    #             # Check if there's a matching (type, key) in export_fields (t, k, _)
-    #             match_found = any(
-    #                 export_item[0] == item[0] and export_item[1] == item[1]
-    #                 for export_item in self.export_fields
-    #             )
-
-    #             if match_found:
-    #                 # Find the first matching metadata or use {} as fallback
-    #                 try:
-    #                     metadata = next(
-    #                         (
-    #                             export_item[2]
-    #                             for export_item in self.export_fields
-    #                             if export_item[0] == item[0]
-    #                             and export_item[1] == item[1]
-    #                         ),
-    #                         {},
-    #                     )
-    #                 except Exception as e:
-    #                     merged.append(item)
-    #                     continue
-
-    #                 merged.append([*item, metadata])
-    #             else:
-    #                 merged.append(item)
-    #         else:
-    #             merged.append(item)
-    #     columns = []
-    #     for column in merged:
-    #         if len(column) >= 3 and isinstance(column[2], dict):
-    #             column = (column[0], column[0], column[2])
-    #         elif len(column) >= 3:
-    #             column = (column[0], column[1])
-    #         columns.append(column)
-
-    #     if export_format == "json":
-    #         response = HttpResponse(
-    #             json.dumps(json_data, indent=4), content_type="application/json"
-    #         )
-    #         response["Content-Disposition"] = (
-    #             f'attachment; filename="{self.export_file_name}.json"'
-    #         )
-    #         return response
-    #     # CSV
-    #     elif export_format == "csv":
-    #         csv_data = dataset.export("csv")
-    #         response = HttpResponse(csv_data, content_type="text/csv")
-    #         response["Content-Disposition"] = (
-    #             f'attachment; filename="{self.export_file_name}.csv"'
-    #         )
-    #         return response
-    #     elif export_format == "pdf":
-
-    #         headers = dataset.headers
-    #         rows = dataset.dict
-
-    #         # Render to HTML using a template
-    #         html_string = render_to_string(
-    #             "generic/export_pdf.html",
-    #             {
-    #                 "headers": headers,
-    #                 "rows": rows,
-    #             },
-    #         )
-
-    #         # Convert HTML to PDF using xhtml2pdf
-    #         result = io.BytesIO()
-    #         pisa_status = pisa.CreatePDF(html_string, dest=result)
-
-    #         if pisa_status.err:
-    #             return HttpResponse("PDF generation failed", status=500)
-
-    #         # Return response
-    #         response = HttpResponse(result.getvalue(), content_type="application/pdf")
-    #         response["Content-Disposition"] = (
-    #             f'attachment; filename="{self.export_file_name}.pdf"'
-    #         )
-    #         return response
-    #     return export_xlsx(json_data, columns, file_name=self.export_file_name)
-
 
 class HorillaSectionView(TemplateView):
     """
@@ -1613,6 +1640,20 @@ class HorillaDetailedView(DetailView):
     cols: dict = {}
     instance = None
     empty_template = None
+    detail_note_method: str = ""
+
+    # Opt-in: pin the title row and the action row, and give the body between
+    # them a bounded height instead of letting the whole dialog scroll. Off by
+    # default so every existing Detail View keeps the whole dialog as one
+    # scroller; a view whose body is long or interactive (a table plus a form,
+    # say) turns it on so its actions stay reachable and the title stays in
+    # view.
+    #
+    # A view that sets this is expected to have ONE body block, and that block
+    # scrolls itself -- the body area is deliberately not a scroller, so the
+    # scrollbar sits beside the content that actually moves rather than running
+    # a full-height track past whatever the block pins at its own top.
+    sticky_chrome: bool = False
 
     # Set on a subclass to self-register as the related-object-link target for `model` (see related_link_registry.py).
     detail_view_url_name = None
@@ -1689,6 +1730,8 @@ class HorillaDetailedView(DetailView):
         context["actions"] = self.actions
         context["action_method"] = self.action_method
         context["cols"] = self.cols
+        context["sticky_chrome"] = self.sticky_chrome
+        context["detail_note_method"] = self.detail_note_method
 
         if instance_ids:
             prev_id, next_id = closest_numbers(instance_ids, pk)
@@ -1720,6 +1763,12 @@ class HorillaTabView(TemplateView):
     view_id: str = ""
     template_name = "generic/horilla_tabs.html"
     show_filter_tags = False
+    # Tabs pass the page they were opened from on as "referrer", which lets a
+    # saved filter (and a default one) made in one tab show up in its sibling
+    # tabs (see saved_filter_path_query). Right for tabs that are views of the
+    # same records; wrong for tabs over different models (e.g. Asset Request
+    # and Service Request), whose filters must stay in their own tab.
+    share_saved_filters_across_tabs: bool = True
 
     tabs: list = []
 
@@ -1745,6 +1794,27 @@ class HorillaTabView(TemplateView):
             self.view_id = get_short_uuid(3, "htv")
         # update_initial_cache(request, CACHE, HorillaTabView)
 
+    def open_tab_index(self, open_tab):
+        """
+        The 1-based position of the tab ?open_tab= names: its number, or its
+        title. A title matches as shown or as written in the code (English),
+        ignoring case and spaces at either end, so a link can name the tab in
+        any language and keeps working when tabs are added or moved.
+        """
+        open_tab = open_tab.strip()
+        if open_tab.isdigit():
+            return int(open_tab)
+        wanted = open_tab.casefold()
+        if not wanted:
+            return None
+        for index, tab in enumerate(self.tabs, start=1):
+            title = tab.get("title", "")
+            with translation.override(None):
+                source = str(title)
+            if wanted in (str(title).strip().casefold(), source.strip().casefold()):
+                return index
+        return None
+
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         if self.request.user:
@@ -1754,19 +1824,26 @@ class HorillaTabView(TemplateView):
             if active_tab:
                 context["active_target"] = active_tab.tab_target
 
-        # ?open_tab=<1-based index> forces a tab open on first load, overriding the last-active tab.
+        # ?open_tab= forces a tab open on first load, overriding the last-active tab.
         # No tag name in the selector: the tab is a <li> in horilla_tabs.html but a <button> in the theme override.
-        open_tab = self.request.GET.get("open_tab")
-        if open_tab and open_tab.isdigit():
-            context["active_target"] = f'[data-target="#{self.view_id}{open_tab}"]'
+        index = self.open_tab_index(self.request.GET.get("open_tab", ""))
+        if index:
+            context["active_target"] = f'[data-target="#{self.view_id}{index}"]'
 
         # Must be a QueryDict, not a plain dict, or multi-valued params (e.g. nested_fields) collapse to their last value.
         extra_params = self.request.GET.copy()
         # open_tab only controls which tab opens; don't forward it as a filter.
         extra_params.pop("open_tab", None)
-        extra_params["referrer"] = self.request.META.get("HTTP_REFERER", "")
+        if self.share_saved_filters_across_tabs:
+            extra_params["referrer"] = self.request.META.get("HTTP_REFERER", "")
+        else:
+            extra_params.pop("referrer", None)
 
         for tab in self.tabs:
+            # A tab that already carries exactly the query it should get (e.g.
+            # only the filters its own list understands) is left as it is.
+            if tab.get("query_scoped"):
+                continue
             parsed = urlparse(tab.get("url", ""))
             combined_query = QueryDict(parsed.query, mutable=True)
             for key in extra_params:
@@ -1779,6 +1856,28 @@ class HorillaTabView(TemplateView):
 
         # CACHE.get(self.request.session.session_key + "cbv")[HorillaTabView] = context
 
+        return context
+
+
+@method_decorator(login_required, name="dispatch")
+@method_decorator(hx_request_required, name="dispatch")
+class HorillaTabContentShell(TemplateView):
+    """
+    Per-tab shell: each tab gets its own Nav plus list container.
+    """
+
+    template_name = "generic/horilla_tab_content_shell.html"
+    nav_url_name = ""
+    container_id = ""
+    tabs_root_id = ""
+    selected_instances_key_id = "selectedInstances"
+
+    def get_context_data(self, **kwargs: Any):
+        context = super().get_context_data(**kwargs)
+        context["nav_url_name"] = self.nav_url_name
+        context["container_id"] = self.container_id
+        context["tabs_root_id"] = self.tabs_root_id
+        context["selected_instances_key_id"] = self.selected_instances_key_id
         return context
 
 
@@ -1820,7 +1919,12 @@ class HorillaCardView(ListView):
     card_attrs: str = """"""
 
     show_filter_tags: bool = True
+    show_quick_date_filters: bool = False
+    quick_date_ranges: list = QUICK_DATE_RANGES
+    quick_date_fields: tuple = ("", "", "")
     filter_keys_to_remove: list = []
+    # {field: value} pairs not shown as filter tags (still applied), e.g. a default
+    hidden_filter_tag_values: dict = {}
 
     records_per_page: int = 0
     card_status_class: str = """"""
@@ -1853,23 +1957,14 @@ class HorillaCardView(ListView):
                         "query_dict"
                     ]
 
+                query_dict = apply_default_saved_filter(
+                    self.request, query_dict, self.filter_class
+                )
                 self._saved_filters = query_dict
                 self.request.exclude_filter_form = True
                 self.queryset = self.filter_class(
                     query_dict, queryset=self.queryset, request=self.request
                 ).qs
-                default_filter = models.SavedFilter.objects.filter(
-                    saved_filter_path_query(self.request),
-                    created_by=self.request.user,
-                    is_default=True,
-                ).first()
-                if not bool(query_dict) and default_filter:
-                    data = eval_validate(default_filter.filter)
-                    query_dict = QueryDict("", mutable=True)
-                    for key, value in data.items():
-                        query_dict[key] = value
-
-                    query_dict._mutable = False
 
         return self.queryset
 
@@ -1884,21 +1979,29 @@ class HorillaCardView(ListView):
         context["actions"] = self.actions
         context["details"] = self.details
         context["show_filter_tags"] = self.show_filter_tags
+        context["show_quick_date_filters"] = self.show_quick_date_filters
+        if self.show_quick_date_filters:
+            context["quick_date_filters"] = get_quick_date_filters(
+                self.quick_date_ranges, self.quick_date_fields
+            )
         context["card_status_class"] = self.card_status_class
         context["card_status_indications"] = self.card_status_indications
         context["custom_body_template"] = self.custom_body_template
         context["custom_empty_template"] = self.custom_empty_template
-        context["saved_filters"] = self._saved_filters
+        context["saved_filters"] = dedupe_single_value_params(self._saved_filters)
 
         if self.show_filter_tags:
             data_dict = parse_qs(self._saved_filters.urlencode())
             data_dict = {
                 key: list(dict.fromkeys(values)) for key, values in data_dict.items()
             }
-            data_dict = get_key_instances(self.model, data_dict)
+            data_dict = get_key_instances(
+                self.model, data_dict, filter_class=self.filter_class
+            )
             remove_keys = set(
                 # nested_fields gets its own "Grouped by: X > Y" line instead of the generic filter-tag rendering.
-                ["filter_applied", "nav_url", "referrer", "nested_fields"]
+                # open_tab only controls which tab opens on load; it's not a real filter.
+                ["filter_applied", "nav_url", "referrer", "nested_fields", "open_tab"]
                 + self.filter_keys_to_remove
             )
 
@@ -1907,7 +2010,16 @@ class HorillaCardView(ListView):
             for key in remove_keys:
                 data_dict.pop(key, None)
 
+            for key, hidden in self.hidden_filter_tag_values.items():
+                if data_dict.get(key) == [str(hidden)]:
+                    data_dict.pop(key)
+
+            data_dict, tag_labels, tag_extras = humanize_filter_tags(
+                data_dict, self.filter_class
+            )
             context["filter_dict"] = data_dict
+            context["filter_tag_labels"] = tag_labels
+            context["filter_tag_extras"] = tag_extras
             context["keys_to_remove"] = keys_to_remove
 
         ordered_ids = list(queryset.values_list("id", flat=True))
@@ -1938,7 +2050,9 @@ class HorillaCardView(ListView):
                     records_per_page=self.records_per_page,
                 )
                 context["queryset"] = queryset[:0]  # empty — groups has the data
-                context["saved_filters"] = self._saved_filters
+                context["saved_filters"] = dedupe_single_value_params(
+                    self._saved_filters
+                )
             except Exception:
                 context["queryset"] = paginator_qry(
                     queryset, self.request.GET.get("page"), self.records_per_page
@@ -2194,26 +2308,54 @@ class HorillaFormView(FormView):
                 ]
                 for dynamic_tuple in self.dynamic_create_fields:
                     view = dynamic_tuple[1]
-                    view.display_title = "Dynamic create"
                     field = dynamic_tuple[0]
                     additional_data_fields = []
                     if len(dynamic_tuple) == 3:
                         additional_data_fields = dynamic_tuple[2]
                     key = self.request.session.session_key + "cbv" + field
-                    field_instance = form.instance._meta.get_field(field)
                     value = form.initial.get(field, [])
-
-                    form_field = forms.ChoiceField
-                    if isinstance(field_instance, models.models.ManyToManyField):
-                        form_field = forms.MultipleChoiceField
-                        if form.instance.pk is not None:
-                            value = list(
-                                getattr(form.instance, field).values_list(
-                                    "id", flat=True
-                                )
+                    try:
+                        # Normal case: `field` is a real field on the
+                        # form's model (FK or M2M).
+                        field_instance = form.instance._meta.get_field(field)
+                        if isinstance(field_instance, models.models.ManyToManyRel):
+                            field_label = form.fields[field].label
+                            is_multi = isinstance(
+                                form.fields[field], forms.ModelMultipleChoiceField
                             )
-                    else:
-                        value = getattr(getattribute(form.instance, field), "pk", value)
+                            if is_multi and form.instance.pk is not None:
+                                value = list(
+                                    getattr(form.instance, field).values_list(
+                                        "id", flat=True
+                                    )
+                                )
+                        else:
+                            field_label = (
+                                form.fields[field].label or field_instance.verbose_name
+                            )
+                            is_multi = isinstance(
+                                field_instance, models.models.ManyToManyField
+                            )
+                            if is_multi and form.instance.pk is not None:
+                                value = list(
+                                    getattr(form.instance, field).values_list(
+                                        "id", flat=True
+                                    )
+                                )
+                            elif not is_multi:
+                                value = getattr(
+                                    getattribute(form.instance, field), "pk", value
+                                )
+                    except FieldDoesNotExist:
+                        field_label = form.fields[field].label
+                        is_multi = isinstance(
+                            form.fields[field], forms.ModelMultipleChoiceField
+                        )
+
+                    view.display_title = _("Create %(label)s") % {"label": field_label}
+                    form_field = (
+                        forms.MultipleChoiceField if is_multi else forms.ChoiceField
+                    )
                     CACHE.set(
                         key,
                         {
@@ -2234,7 +2376,12 @@ class HorillaFormView(FormView):
                     queryset = form.fields[field].queryset
                     choices = [(instance.id, instance) for instance in queryset]
                     choices.insert(0, ("", "Select option"))
-                    choices.append(("dynamic_create", "Dynamic create"))
+                    choices.append(
+                        (
+                            "dynamic_create",
+                            _("Create %(label)s") % {"label": field_label},
+                        )
+                    )
                     attrs = form.fields[field].widget.attrs
                     for data_field in additional_data_fields:
 
@@ -2340,15 +2487,26 @@ class HorillaNavView(TemplateView):
     actions: list = []
     group_by_fields: list = []
     nested_group_by_fields: list = []
-    filter_form_context_name: str = ""
+    filter_form_context_name: str = "form"
     filter_instance: FilterSet = None
     filter_instance_context_name: str = ""
     filter_body_template: str = ""
     empty_inputs: list = []
     view_types: list = []
     create_attrs: str = """"""
+    # A template shown beside the title (an indicator, a count) and the context it needs; nothing by default.
+    nav_info_template: str = ""
+    nav_info_context: dict = {}
+    create_label: str = ""
+    # An ion-icon name shown on the create button in place of the "+" glyph.
+    create_icon: str = ""
+    # Hide the search box in generic/inline_nav.html; the form (which also
+    # auto-loads the list) is still rendered.
+    hide_search: bool = False
     apply_first_filter = True
     default_group_by: str = ""
+    # Optional multi-level default for the nested "Grouped by" bar; falls back to [default_group_by].
+    default_nested_group_by: list = []
     # Opt-in redesign of the Filter dropdown's accordion sections (see horilla_nav.html's .oh-filter-modern styles).
     modern_filter: bool = False
 
@@ -2469,6 +2627,8 @@ class HorillaNavView(TemplateView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context["nav_title"] = self.nav_title
+        context["nav_info_template"] = self.nav_info_template
+        context.update(self.nav_info_context)
         context["search_url"] = self.search_url
         context["search_swap_target"] = self.search_swap_target
         context["search_input_attrs"] = self.search_input_attrs
@@ -2476,8 +2636,24 @@ class HorillaNavView(TemplateView):
         context["nested_group_by_fields"] = self.nested_group_by_fields
         get_params = self._effective_get_params()
         nested_selected = get_params.getlist("nested_fields")
+        if (
+            not nested_selected
+            and self.request
+            and self.search_url
+            and self.request.session.session_key
+        ):
+            nested_selected = (
+                CACHE.get(
+                    nested_group_by_cache_key(
+                        self.request.session.session_key, self.search_url
+                    )
+                )
+                or []
+            )
         if not nested_selected:
-            nested_selected = [self.default_group_by] if self.default_group_by else [""]
+            nested_selected = list(self.default_nested_group_by) or (
+                [self.default_group_by] if self.default_group_by else [""]
+            )
         context["nested_fields_selected"] = nested_selected
         context["actions"] = self.actions
         context["filter_body_template"] = self.filter_body_template
@@ -2489,6 +2665,9 @@ class HorillaNavView(TemplateView):
         # Filled in below once the request-bound filterset exists; which rows are applied depends on this request's GET data.
         context["custom_filter_rows"] = []
         context["create_attrs"] = self.create_attrs
+        context["create_label"] = self.create_label
+        context["create_icon"] = self.create_icon
+        context["hide_search"] = self.hide_search
         context["search_in"] = self.search_in
         context["apply_first_filter"] = self.apply_first_filter
         context["default_group_by"] = self.default_group_by
@@ -2510,7 +2689,9 @@ class HorillaNavView(TemplateView):
             context["custom_filter_rows"] = getattr(filterset, "custom_filter_rows", [])
             context["applied_filter_count"] = self._get_applied_filter_count(filterset)
 
-        active_view = models.ActiveView.objects.filter(path=self.request.path).first()
+        active_view = models.ActiveView.objects.filter(
+            path=self.request.path, created_by=self.request.user
+        ).first()
         # An explicit ?view= outranks the persisted one for this render, so the toggle and rendered content agree; persisting happens elsewhere.
         requested_view = self.request.GET.get("view")
         if requested_view and (not active_view or active_view.type != requested_view):
@@ -2656,9 +2837,16 @@ class HorillaProfileView(DetailView):
 
         return view
 
+    def get_status_ribbon(self, instance):
+        """
+        Override to show a corner ribbon, e.g. {"label": _("Rejected"), "variant": "danger"}.
+        """
+        return None
+
     def get_context_data(self, **kwargs: Any) -> dict:
         context = super().get_context_data(**kwargs)
         context["instance"] = context["object"]
+        context["status_ribbon"] = self.get_status_ribbon(context["instance"])
         context["tabs"] = self.tabs
         context["view_id"] = self.view_id
         active_tab = models.ActiveTab.objects.filter(
@@ -2666,6 +2854,20 @@ class HorillaProfileView(DetailView):
         ).first()
         if active_tab:
             context["active_target"] = active_tab.tab_target
+
+        # ?open_tab=<tab title, in English> opens that tab on load, overriding the
+        # last-active tab (e.g. a dashboard row linking to a candidate's
+        # "Scheduled Interviews"). Matched against the untranslated titles so the
+        # link works in any language; the button itself carries the translated one.
+        open_tab = self.request.GET.get("open_tab")
+        if open_tab:
+            for tab in self.tabs:
+                with translation.override("en"):
+                    english_title = str(tab["title"])
+                local_title = str(tab["title"])
+                if english_title == open_tab and not re.search(r'["\`$]', local_title):
+                    context["active_target"] = f'[data-tab="{local_title}"]'
+                    break
 
         instance_ids = self.request.session.get(self.ordered_ids_key, [])
 
@@ -2696,7 +2898,16 @@ class HorillaProfileView(DetailView):
             user_id=self.request.user, path=self.request.path_info
         ).first()
 
-        self.visible_tabs = self.tabs.copy()
+        from horilla_views.templatetags.generic_template_filters import (
+            accessibility as tab_accessibility,
+        )
+
+        self.visible_tabs = [
+            tab
+            for tab in self.tabs
+            if not tab.get("accessibility")
+            or tab_accessibility(tab["accessibility"], context["instance"])
+        ]
 
         self.tabs_list = [(tab["title"], tab["title"]) for tab in self.visible_tabs]
 
@@ -2746,7 +2957,7 @@ class HorillaProfileView(DetailView):
 def dispatch_profile_tab(request, tab_key: str, pk: int, *args, **kwargs):
     """Resolve any HorillaProfileView tab through one static route, looking the view up in _tab_view_registry (avoids racy per-tab URL registration across worker processes)."""
     if not request.user.is_authenticated:
-        return redirect(f"{reverse('login')}?next={request.path}")
+        return unauthenticated_response(request)
     view_func = HorillaProfileView._tab_view_registry.get(tab_key)
     if view_func is None:
         raise Http404(f"No profile tab registered for '{tab_key}'")

@@ -17,6 +17,15 @@
         #ticketComment + .note-editor .note-editable {
             border-radius: 12px;
         }
+
+        /* Dark Mode Overrides for Rich Text Editor */
+        body.dark #ticketComment + .note-editor .note-editable {
+            background-color: #242424;
+            color: #e5e7eb;
+        }
+        body.dark #ticketComment + .note-editor.note-frame {
+            background-color: #1b1b1b;
+        }
     </style>
     <button
         class="reload-record"
@@ -25,6 +34,7 @@
         hx-get="{{request.path}}?{{saved_filters.urlencode}}"
         hx-target="#ticketCommentContainer"
         hx-select="#ticketCommentContainer"
+        hx-select-oob="#fileNamePreview"
         hx-swap="outerHTML"
         hx-on:click="htmxLoadIndicator(this);"
     >
@@ -37,53 +47,53 @@
         <div class="col-span-12 lg:col-span-3 border-r border-dark-50 pe-4">
             <div class="bg-white rounded-md shadow-card p-3">
                 <div class="h-[calc(100vh_-_160px)] overflow-hidden overflow-y-auto p-3 flex flex-col">
-                    <div class="flex justify-end pb-0">
-                        <div class="flex gap-1 cursor-pointer">
-                            <a
-                                href="{% url 'ticket-detail' prev_id %}"
-                                class="p-2 w-8 h-8 justify-center bg-primary-600 text-white rounded-full text-xs flex items-center gap-2 hover:bg-primary-800 transition duration-300"
+
+                    <h3 class="text-lg font-semibold">{{ ticket.title|title }}</h3>
+                    <div class="flex justify-between items-center py-3">
+                        <div class="w-[150px]">
+                        {% if perms.helpdesk.change_ticket or request.user.employee_get|is_department_manager:ticket or request.user.employee_get in ticket.assigned_to.all or request.user.employee_get == ticket.employee_id %}
+                            <select
+                                name="status_update"
+                                title="{% trans 'Status' %}"
+                                class="oh-select"
+                                data-ticket="{{ticket.id}}"
+                                onchange="updateStatus(this)"
                             >
-                                <i class="fa-solid fa-angle-left"></i>
-                            </a>
-                            <a
-                                href="{% url 'ticket-detail' next_id %}"
-                                class="p-2 w-8 h-8 justify-center bg-primary-600 text-white rounded-full text-xs flex items-center gap-2 hover:bg-primary-800 transition duration-300"
-                            >
-                                <i class="fa-solid fa-angle-right"></i>
-                            </a>
-                        </div>
-                    </div>
-                    <div class="flex items-center justify-between p-3">
-                        <h3 class="text-lg font-semibold">{{ ticket.title|title }}</h3>
-                        <div class="relative">
-                            <div class="w-[100px]">
-                                {% if perms.helpdesk.change_ticket or request.user.employee_get|is_department_manager:ticket or request.user.employee_get in ticket.assigned_to.all or request.user.employee_get == ticket.employee_id %}
-                                    <select
-                                        name="status_update"
-                                        title="{% trans 'Status' %}"
-                                        class="oh-select"
-                                        data-ticket="{{ticket.id}}"
-                                        onchange="updateStatus(this)"
-                                        style="width: 190px; align-items: center; border: 1px solid #aaa; border-radius: 2px; background-color: #fff"
+                                {% for status in ticket_status %}
+                                    <option
+                                        value="{{status.0}}"
+                                        {% if status.0 == ticket.status %}
+                                            selected
+                                        {% endif %}
                                     >
-                                        {% for status in ticket_status %}
-                                            <option
-                                                value="{{status.0}}"
-                                                {% if status.0 == ticket.status %}
-                                                    selected
-                                                {% endif %}
-                                            >
-                                                <span class="oh-dot oh-dot--small oh-dot--warning">{{ status.1 }}</span>
-                                            </option>
-                                        {% endfor %}
-                                    </select>
-                                {% else %}
-                                    <button class="oh-input">{{ ticket.get_status_display }}</button>
-                                {% endif %}
+                                        <span class="oh-dot oh-dot--small oh-dot--warning">{{ status.1 }}</span>
+                                    </option>
+                                {% endfor %}
+                            </select>
+                        {% else %}
+                            <button class="oh-input">{{ ticket.get_status_display }}</button>
+                        {% endif %}
+                        </div>
+                        <div class="flex justify-end pb-0">
+
+                            <div class="flex gap-1 cursor-pointer">
+                                <a
+                                    href="{% url 'ticket-detail' prev_id %}"
+                                    class="p-2 w-8 h-8 justify-center bg-primary-600 text-white rounded-full text-xs flex items-center gap-2 hover:bg-primary-800 transition duration-300"
+                                >
+                                    <i class="fa-solid fa-angle-left"></i>
+                                </a>
+                                <a
+                                    href="{% url 'ticket-detail' next_id %}"
+                                    class="p-2 w-8 h-8 justify-center bg-primary-600 text-white rounded-full text-xs flex items-center gap-2 hover:bg-primary-800 transition duration-300"
+                                >
+                                    <i class="fa-solid fa-angle-right"></i>
+                                </a>
                             </div>
                         </div>
                     </div>
-                    <div class="bg-[#f7f7f7] p-3 rounded-md mb-3">
+
+                    <div class="bg-primary-50 p-3 rounded-md mb-3">
                         <div class="flex justify-between items-center text-sm mb-3">
                             <span class="font-medium text-xs">{% trans "Ticket ID" %}</span>
                             <span
@@ -102,11 +112,30 @@
                         </div>
                         <div class="flex justify-between items-center text-sm mb-3">
                             <span class="font-medium text-xs">{% trans "Deadline" %}</span>
-                            <span class="font-medium dateformat_changer">{{ ticket.deadline }}</span>
+                            {% if ticket.can_manage_priority %}
+                                <form
+                                    hx-post="{% url 'update-deadline' ticket.id %}"
+                                    hx-trigger="change"
+                                    hx-swap="none"
+                                    method="post"
+                                >
+                                    {% csrf_token %}
+                                    <input
+                                        type="date"
+                                        name="deadline"
+                                        class="oh-input"
+                                        value="{{ ticket.deadline|date:'Y-m-d' }}"
+                                    >
+                                </form>
+                            {% elif ticket.deadline %}
+                                <span class="font-medium dateformat_changer">{{ ticket.deadline }}</span>
+                            {% else %}
+                                <span class="font-medium">-</span>
+                            {% endif %}
                         </div>
                         <div class="flex justify-between items-center text-sm mb-3">
                             <span class="font-medium text-xs">{% trans "Priority" %}</span>
-                            {% if perms.helpdesk.change_ticket or request.user.employee_get|is_department_manager:ticket or request.user.employee_get in ticket.assigned_to.all or request.user.employee_get == ticket.employee_id %}
+                            {% if ticket.can_manage_priority %}
                                 <form hx-swap="none" hx-post="{% url 'update-priority' ticket.id %}" method="post">
                                     {% csrf_token %}
                                     <div class="d-flex">
@@ -142,15 +171,7 @@
                                     </div>
                                 </form>
                             {% else %}
-                                <ul class="flex gap-1 text-xs">
-                                    {% for i in "123" %}
-                                        <li>
-                                            <i
-                                                class="fa-solid fa-star {% if rating >= i %}text-[#FFA800] {% else %} text-[#dfdfdf]{% endif %}"
-                                            ></i>
-                                        </li>
-                                    {% endfor %}
-                                </ul>
+                                {{ ticket.get_priority_stars|safe }}
                             {% endif %}
                         </div>
                         <div class="flex justify-between items-center text-sm mb-5">
@@ -170,13 +191,16 @@
                                     {{ tag_form.tags }}
                                 </div>
                             {% else %}
-                                <span class="text-sm text-grey font-bold">
+                                <div class="flex flex-wrap gap-1">
                                     {% for tag in ticket.tags.all %}
-                                        {{ tag }},
+                                        <span
+                                            class="inline-block px-2.5 py-0.5 rounded-full text-xs font-medium whitespace-nowrap"
+                                            style="{{ tag.color|tag_pill_style }}"
+                                        >{{ tag }}</span>
                                     {% empty %}
-                                        {% trans "No tags assigned" %}
+                                        <span class="text-sm text-grey font-bold">{% trans "No tags assigned" %}</span>
                                     {% endfor %}
-                                </span>
+                                </div>
                             {% endif %}
                         </div>
                     </div>
@@ -189,12 +213,12 @@
                             {{ remaining }}
                         </p>
                     </div>
-                    <div class="bg-[#f7f7f7] p-3 rounded-md mb-3">
+                    <div class="bg-primary-50 p-3 rounded-md mb-3">
                         <div class="flex justify-between items-center text-sm mb-3">
                             {% if perms.helpdesk.change_ticket or request.user.employee_get == ticket.employee_id %}
                                 <p>{% trans "Forwarded to" %}</p>
                                 <button
-                                    class="w-6 h-6 rounded-md bg-info-600 flex items-center justify-center text-white text-xs transition duration-300 hover:bg-info-700"
+                                    class="w-6 h-6 rounded-md bg-primary-600 flex items-center justify-center text-white text-xs transition duration-300 hover:bg-primary-700"
                                     hx-get="{% url 'ticket-change-raised-on' ticket.id %}"
                                     data-target="#objectDetailsModalW25"
                                     data-toggle="oh-modal-toggle"
@@ -214,7 +238,7 @@
                             <div class="flex gap-1">
                                 {% if perms.helpdesk.change_claimrequest or perms.helpdesk.change_ticket or request.user.employee_get|is_department_manager:ticket %}
                                     <button
-                                        class="w-6 h-6 rounded-md bg-info-600 flex items-center justify-center text-white text-xs transition duration-300 hover:bg-info-700"
+                                        class="w-6 h-6 rounded-md bg-primary-600 flex items-center justify-center text-white text-xs transition duration-300 hover:bg-primary-700"
                                         data-toggle="oh-modal-toggle"
                                         data-target="#objectDetailsModal"
                                         hx-get="{% url 'view-ticket-claim-request' ticket.id %}"
@@ -227,7 +251,7 @@
 
                                 {% if perms.helpdesk.change_ticket or request.user.employee_get|is_department_manager:ticket %}
                                     <button
-                                        class="w-6 h-6 rounded-md bg-info-600 flex items-center justify-center text-white text-xs transition duration-300 hover:bg-info-700"
+                                        class="w-6 h-6 rounded-md bg-primary-600 flex items-center justify-center text-white text-xs transition duration-300 hover:bg-primary-700"
                                         hx-get="{% url 'ticket-change-assignees' ticket.id %}"
                                         data-toggle="oh-modal-toggle"
                                         data-target="#objectDetailsModalW25"
@@ -251,7 +275,7 @@
                                                 <img
                                                     src="{{employee.get_avatar}}"
                                                     alt=""
-                                                    class="w-6 h-6 rounded-full"
+                                                    class="w-6 h-6 rounded-full object-cover"
                                                 >
                                             </a>
                                         </span>
@@ -309,7 +333,7 @@
                             {% if attachments %}
                                 {% for attachment in attachments %}
                                     {% with extension=attachment.file.name|lower|slice:"-4:" %}
-                                        <div class="relative fileItem">
+                                        <div class="relative fileItem" style="display: inline-block; width: 32px; height: 32px" data-attachment-id="{{ attachment.id }}">
                                             <a
                                                 class="me-2"
                                                 data-toggle="oh-modal-toggle"
@@ -317,38 +341,35 @@
                                                 hx-target="#viewFile"
                                                 hx-get="{% url 'view-ticket-document' attachment.id %}"
                                             >
-                                                <div class="oh-helpdesk__icon">
-                                                    <span
-                                                        title="{{ attachment }}"
-                                                        class="
-                                                            oh-file-icon
-                                                            {% if extension == '.pdf' %} oh-file-icon--pdf
-                                                            {% elif extension in '.jpg .jpeg .png .gif .svg' %} oh-file-icon--image
-                                                            {% elif extension in '.mp3 .wav .ogg' %} oh-file-icon--audio
-                                                            {% elif extension in '.doc .docx' %} oh-file-icon--word
-                                                            {% elif extension in '.xls .xlsx' %} oh-file-icon--excel
-                                                            {% elif extension in '.ppt .pptx' %} oh-file-icon--powerpoint
-                                                            {% elif extension in '.html' %} oh-file-icon--html
-                                                            {% else %} oh-file-icon--default
-                                                            {% endif %}
-                                                        "
-                                                    >
-                                                    </span>
-                                                </div>
+                                                <span
+                                                    title="{{ attachment }}"
+                                                    class="
+                                                        oh-file-icon
+                                                        {% if extension == '.pdf' %} oh-file-icon--pdf
+                                                        {% elif extension in '.jpg .jpeg .png .gif .svg' %} oh-file-icon--image
+                                                        {% elif extension in '.mp3 .wav .ogg' %} oh-file-icon--audio
+                                                        {% elif extension in '.doc .docx' %} oh-file-icon--word
+                                                        {% elif extension in '.xls .xlsx' %} oh-file-icon--excel
+                                                        {% elif extension in '.ppt .pptx' %} oh-file-icon--powerpoint
+                                                        {% elif extension in '.html' %} oh-file-icon--html
+                                                        {% else %} oh-file-icon--default
+                                                        {% endif %}
+                                                    "
+                                                    style="width: 32px; height: 32px"
+                                                ></span>
                                             </a>
-                                            <span
-                                                class="absolute attachmentDelete"
-                                                style="top: -6px; right: 0px; color: red; font-size: 16px; cursor: pointer"
-                                                title="{% trans 'Delete attachment' %}"
+                                            <button
+                                                type="button"
+                                                class="absolute -top-1.5 right-0 p-0 border-0 bg-transparent leading-none cursor-pointer"
+                                                title="{% trans 'Delete' %}"
                                                 hx-delete="{% url 'delete-ticket-document' attachment.id %}"
                                                 hx-confirm="{% trans 'Are you sure you want to delete this file?' %}"
-                                                hx-swap="delete"
-                                                hx-target="closest .fileItem"
+                                                hx-swap="none"
                                                 hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'
-                                                hx-on-htmx-after-request="$('#reloadMessagesButton').click();"
+                                                hx-on-htmx-after-request="$('[data-attachment-id={{ attachment.id }}]').remove(); $('#reloadMessagesButton').click();"
                                             >
-                                                &times;
-                                            </span>
+                                                <img src="{% static 'images/ui/minus-icon.png' %}" class="block w-4 h-4" alt="">
+                                            </button>
                                         </div>
                                     {% endwith %}
                                 {% endfor %}
@@ -365,7 +386,7 @@
                 <div class="flex justify-end">
                     {% if perms.helpdesk.change_ticket or request.user.employee_get|is_department_manager:ticket %}
                         <button
-                            class="p-3 h-6 mb-2 rounded-md bg-info-600 flex items-center justify-center text-white text-xs transition duration-300 hover:bg-info-700"
+                            class="p-3 h-6 mb-2 rounded-md bg-primary-600 flex items-center justify-center text-white text-xs transition duration-300 hover:bg-primary-700"
                             title="{% trans 'Edit Ticket' %}"
                             data-toggle="oh-modal-toggle"
                             data-target="#objectCreateModal"
@@ -378,13 +399,14 @@
                     {% endif %}
                 </div>
                 <div class="h-[80%] lg:h-[calc(100%_-_55px)]">
-                    <div class="bg-[#fff6e8] p-3 rounded-md border border-[#ffe2b6] mb-5">
+                    <div class="bg-primary-50 p-3 rounded-md border border-primary-200 mb-5">
                         <div class="flex items-center justify-between mb-3">
                             <div class="flex gap-3 items-center font-semibold text-sm">
                                 <img
                                     src="{{ticket.employee_id.get_avatar}}"
                                     alt=""
                                     width="30"
+                                    class="w-8 h-8 rounded-full object-cover"
                                 ><span>{{ ticket.employee_id }}</span>
                             </div>
                             <p class="text-sm text-[#ff8c00] font-semibold">
@@ -398,38 +420,29 @@
                     <div class="h-[calc(100vh_-_365px)] overflow-hidden overflow-y-auto p-5" id="ticketContainer">
                         {% for item in sorted_activity_list %}
                             {% if item.type == 'comment' %}
-                                <div class="w-full flex mb-3 {% if item.comment.employee_id == ticket.employee_id %}justify-end {% else %}justify-start {% endif %}">
-                                    <div class="bg-[#d944bb1a] p-5 rounded-2xl max-w-[90%] md:w-[60%] mb-3 md:mb-1">
-                                        <div class="flex flex-wrap items-center justify-between mb-3">
-                                            <div class="flex gap-3 items-center font-semibold text-sm">
+                                <div class="w-full flex mb-2 {% if item.comment.employee_id == request.user.employee_get %}justify-end {% else %}justify-start {% endif %}">
+                                    <div
+                                        class="comment_container bg-primary-50 px-3 py-2 rounded-xl max-w-[90%] md:w-[60%]"
+                                        data-comment-id="{{item.comment.id}}"
+                                        data-edit-url="{% url 'comment-edit' %}?comment_id={{item.comment.id}}"
+                                    >
+                                        <div class="flex items-center justify-between gap-4">
+                                            <div class="flex items-center gap-2 min-w-0">
                                                 <img
                                                     src="{{item.comment.employee_id.get_avatar}}"
                                                     alt="{{item.comment.employee_id}}"
-                                                    width="30"
-                                                    class="rounded-full"
-                                                ><span>{{ item.comment.employee_id.get_full_name }}</span>
+                                                    class="w-6 h-6 rounded-full object-cover shrink-0"
+                                                >
+                                                <span class="text-xs font-semibold truncate">{{ item.comment.employee_id.get_full_name }}</span>
                                             </div>
-                                            <p class="text-sm font-semibold">
-                                                <span class="dateformat_changer">{{ item.comment.date|date }}</span>
-                                                <span class="timeformat_changer">{{ item.comment.date|time }}</span>
-                                            </p>
-                                        </div>
-                                        <div class="comment_container flex justify-between items-center">
-                                            <textarea
-                                                class="w-full comment_input"
-                                                data-comment-id="{{item.comment.id}}"
-                                                hidden
-                                                hx-post="{% url 'comment-edit' %}?comment_id={{item.comment.id}}"
-                                                name="new_comment"
-                                                hx-trigger="focusout"
-                                            >{{item.comment.comment}}</textarea>
-                                            <span class="text-sm text-[#333] comment_text">
-                                                {{ item.comment.comment|sanitize_html }}
-                                            </span>
-                                            <div class="oh-btn-group" style="border: none">
+                                            <div class="flex items-center gap-1 shrink-0">
+                                                <p class="text-[11px] font-medium text-gray-500 mb-0 whitespace-nowrap">
+                                                    <span class="dateformat_changer">{{ item.comment.date|date }}</span>
+                                                    <span class="timeformat_changer">{{ item.comment.date|time }}</span>
+                                                </p>
                                                 {% if request.user.employee_get|is_department_manager:ticket or perms.helpdesk.change_comment or request.user.employee_get == item.comment.employee_id %}
                                                     <a
-                                                        class="oh-btn p-3 edit_comment"
+                                                        class="edit_comment w-6 h-6 flex items-center justify-center rounded-md cursor-pointer text-gray-500 hover:bg-primary-100 hover:text-primary-700 transition"
                                                         title="{% trans 'Edit' %}"
                                                         onclick="toggleCommentEdit(this)"
                                                     >
@@ -442,47 +455,65 @@
                                                         hx-get="{% url 'comment-delete' item.comment.id %}"
                                                         type="button"
                                                         title="{% trans 'Delete' %}"
-                                                        class="oh-btn p-3 text-danger"
+                                                        class="w-6 h-6 flex items-center justify-center rounded-md cursor-pointer text-danger hover:bg-primary-100 transition"
                                                     >
                                                         <ion-icon name="trash-outline"></ion-icon>
                                                     </a>
                                                 {% endif %}
                                             </div>
                                         </div>
-                                        <div class="w-[80%] overflow-x-auto flex">
-                                            {% if item.comment.comment_attachment.all %}
+                                        <div
+                                            id="commentText{{item.comment.id}}"
+                                            class="comment_text text-sm text-[#333] break-words mt-1 ps-2{% if not item.comment.comment.strip %} hidden{% endif %}"
+                                            data-raw="{{ item.comment.comment }}"
+                                        >{{ item.comment.comment|sanitize_html }}</div>
+                                        {% if item.comment.comment_attachment.all %}
+                                            <div class="overflow-x-auto flex mt-1 pt-1.5 pr-1.5">
                                                 {% for attachment in item.comment.comment_attachment.all %}
                                                     {% with extension=attachment.file.name|lower|slice:"-4:" %}
-                                                        <a
-                                                            class="me-2"
-                                                            data-toggle="oh-modal-toggle"
-                                                            data-target="#viewFileModal"
-                                                            hx-target="#viewFile"
-                                                            hx-get="{% url 'view-ticket-document' attachment.id %}"
-                                                        >
-                                                            <div class="oh-helpdesk__icon bg-[#d944bb1a]">
-                                                                <span
-                                                                    class="
-                                                                        oh-file-icon
-                                                                        {% if extension == '.pdf' %} oh-file-icon--pdf
-                                                                        {% elif extension in '.jpg .jpeg .png .gif .svg' %} oh-file-icon--image
-                                                                        {% elif extension in '.mp3 .wav .ogg' %} oh-file-icon--audio
-                                                                        {% elif extension in '.doc .docx' %} oh-file-icon--word
-                                                                        {% elif extension in '.xls .xlsx' %} oh-file-icon--excel
-                                                                        {% elif extension in '.ppt .pptx' %} oh-file-icon--powerpoint
-                                                                        {% elif extension in '.html' %} oh-file-icon--html
-                                                                        {% else %} oh-file-icon--default
-                                                                        {% endif %}
-                                                                    "
-                                                                    title="{{ attachment }}"
-                                                                >
-                                                                </span>
-                                                            </div>
-                                                        </a>
+                                                        <div class="relative me-2" data-attachment-id="{{ attachment.id }}">
+                                                            <a
+                                                                data-toggle="oh-modal-toggle"
+                                                                data-target="#viewFileModal"
+                                                                hx-target="#viewFile"
+                                                                hx-get="{% url 'view-ticket-document' attachment.id %}"
+                                                            >
+                                                                <div class="flex items-center">
+                                                                    <span
+                                                                        class="
+                                                                            oh-file-icon
+                                                                            {% if extension == '.pdf' %} oh-file-icon--pdf
+                                                                            {% elif extension in '.jpg .jpeg .png .gif .svg' %} oh-file-icon--image
+                                                                            {% elif extension in '.mp3 .wav .ogg' %} oh-file-icon--audio
+                                                                            {% elif extension in '.doc .docx' %} oh-file-icon--word
+                                                                            {% elif extension in '.xls .xlsx' %} oh-file-icon--excel
+                                                                            {% elif extension in '.ppt .pptx' %} oh-file-icon--powerpoint
+                                                                            {% elif extension in '.html' %} oh-file-icon--html
+                                                                            {% else %} oh-file-icon--default
+                                                                            {% endif %}
+                                                                        "
+                                                                        title="{{ attachment }}"
+                                                                    >
+                                                                    </span>
+                                                                </div>
+                                                            </a>
+                                                            <button
+                                                                type="button"
+                                                                class="absolute -top-1.5 -right-1.5 p-0 border-0 bg-transparent leading-none cursor-pointer"
+                                                                title="{% trans 'Delete' %}"
+                                                                hx-delete="{% url 'delete-ticket-document' attachment.id %}"
+                                                                hx-confirm="{% trans 'Are you sure you want to delete this file?' %}"
+                                                                hx-swap="none"
+                                                                hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'
+                                                                hx-on-htmx-after-request="$('[data-attachment-id={{ attachment.id }}]').remove(); $('#reloadMessagesButton').click();"
+                                                            >
+                                                                <img src="{% static 'images/ui/minus-icon.png' %}" class="block w-3.5 h-3.5" alt="">
+                                                            </button>
+                                                        </div>
                                                     {% endwith %}
                                                 {% endfor %}
-                                            {% endif %}
-                                        </div>
+                                            </div>
+                                        {% endif %}
                                     </div>
                                 </div>
                             {% elif item.type == 'history' %}
@@ -494,16 +525,26 @@
                                 {% else %}
                                     <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
                                         <div class="flex flex-wrap items-center gap-1.5 text-sm min-w-0">
-                                            <span><i>{{ item.history.updated_by }}</i> {% trans "updated" %} <strong>{{ item.history.changes.0.field|safe }}</strong></span>
-                                            <span class="inline-flex max-w-full items-center rounded-md px-2 py-0.5 text-xs bg-primary-50 text-dark-100 border border-dark-50" style="text-decoration:line-through;text-decoration-color:#c4c4c4;">
+                                            <span><i>{{ item.history.updated_by }}</i> {% trans "updated" %} <strong
+                                                >{{ item.history.changes.0.field|safe }}</strong></span>
+                                            <span
+                                                class="inline-flex max-w-full items-center rounded-md px-2 py-0.5 text-xs bg-gray-100 text-gray-600 border border-gray-200"
+                                                style="text-decoration: line-through; text-decoration-color: #c4c4c4"
+                                            >
                                                 {% if item.history.changes.0.is_fk %}
                                                     {{ item.history.pair.1|fk_history:item.history.changes.0|safe }}
                                                 {% else %}
                                                     {{ item.history.changes.0.old|safe }}
                                                 {% endif %}
                                             </span>
-                                            <img src="{% static '/images/ui/arrow-right-line.svg' %}" alt="" class="w-3 h-3 opacity-60">
-                                            <span class="inline-flex max-w-full items-center rounded-md px-2 py-0.5 text-xs font-medium bg-green-50 text-green-700 border border-green-200">
+                                            <img
+                                                src="{% static '/images/ui/arrow-right-line.svg' %}"
+                                                alt=""
+                                                class="w-3 h-3 opacity-60"
+                                            >
+                                            <span
+                                                class="inline-flex max-w-full items-center rounded-md px-2 py-0.5 text-xs font-medium bg-green-50 text-green-700 border border-green-200"
+                                            >
                                                 {% if item.history.changes.0.is_fk %}
                                                     {{ item.history.pair.0|fk_history:item.history.changes.0|safe }}
                                                 {% else %}
@@ -512,8 +553,12 @@
                                             </span>
                                         </div>
                                         <p class="text-sm text-primary-600 font-semibold mb-0">
-                                            <span class="dateformat_changer">{{ item.history.pair.0.history_date|date }}</span>
-                                            <span class="timeformat_changer">{{ item.history.pair.0.history_date|time }}</span>
+                                            <span
+                                                class="dateformat_changer"
+                                            >{{ item.history.pair.0.history_date|date }}</span>
+                                            <span
+                                                class="timeformat_changer"
+                                            >{{ item.history.pair.0.history_date|time }}</span>
                                         </p>
                                     </div>
                                 {% endif %}
@@ -566,7 +611,7 @@
 
                                     <!-- Textarea -->
                                     <textarea
-                                        class="w-full p-3 rounded-full text-sm bg-[#f1f1f1] placeholder:text-xs focus:outline-none resize-none"
+                                        class="w-full p-3 rounded-3xl text-sm bg-primary-50 placeholder:text-xs focus:outline-none resize-none overflow-hidden"
                                         placeholder="{% trans 'Write your message here...' %}"
                                         name="comment"
                                         id="ticketComment"
@@ -576,7 +621,7 @@
                                     <button
                                         type="submit"
                                         onclick="validateComment(event)"
-                                        class="h-9 w-9 flex justify-center items-center cursor-pointer bg-white text-brand-600 rounded-full hover:bg-brand-200 transition duration-300"
+                                        class="h-9 w-9 flex justify-center items-center cursor-pointer bg-white text-primary-600 rounded-full hover:bg-primary-200 transition duration-300"
                                         title="{% trans 'Send' %}"
                                     >
                                         <i class="fa-solid fa-paper-plane"></i>
@@ -599,7 +644,12 @@
                     aria-label="{% trans 'Close' %}"
                     onclick="$(this).closest('.oh-modal--show').removeClass('oh-modal--show')"
                 >
-                    <ion-icon name="close-outline" role="img" class="md hydrated" aria-label="{% trans 'close outline' %}"></ion-icon>
+                    <ion-icon
+                        name="close-outline"
+                        role="img"
+                        class="md hydrated"
+                        aria-label="{% trans 'close outline' %}"
+                    ></ion-icon>
                 </button>
             </div>
             <div class="oh-modal__dialog-body" id="viewFile"></div>
@@ -607,7 +657,17 @@
     </div>
 
     <script>
-        $('#fileUpload').on('change', function () {
+        function autosizeTicketTextarea(el) {
+            el.style.height = 'auto';
+            el.style.height = Math.min(el.scrollHeight, 160) + 'px';
+            el.style.overflowY = el.scrollHeight > 160 ? 'auto' : 'hidden';
+        }
+
+        $(document).off('input.ticketAutosize').on('input.ticketAutosize', '#ticketComment, .comment_input', function () {
+            autosizeTicketTextarea(this);
+        });
+
+        $(document).off('change.ticketFileCount', '#fileUpload').on('change.ticketFileCount', '#fileUpload', function () {
             const fileCount = this.files.length;
             const $countSpan = $('#fileCount');
 
@@ -643,31 +703,38 @@
             });
         }
 
+        function ticketSummernoteOptions(extra) {
+            return $.extend({
+                minHeight: 80,
+                maxHeight: 220,
+                toolbar: [
+                    ['style', ['bold', 'italic', 'underline']],
+                    ['font', ['strikethrough']],
+                    ['color', ['color']],
+                    ['para', ['ul', 'ol']],
+                    ['insert', ['link']]
+                ],
+                callbacks: {
+                    onInit: function () {
+                        $('.note-statusbar').hide();
+                    }
+                }
+            }, extra);
+        }
+
         function toggleRichText() {
             const $el = $("#ticketComment");
             const isActive = $el.next('.note-editor').length > 0;
 
             if (isActive) {
                 $el.summernote('destroy');
+                autosizeTicketTextarea($el[0]);
             } else {
                 const html = $el.val();
 
-                $el.summernote({
+                $el.summernote(ticketSummernoteOptions({
                     placeholder: 'Write your message with formatting...',
-                    height: 80,
-                    toolbar: [
-                        ['style', ['bold', 'italic', 'underline']],
-                        ['font', ['strikethrough']],
-                        ['color', ['color']],
-                        ['para', ['ul', 'ol']],
-                        ['insert', ['link']]
-                    ],
-                    callbacks: {
-                        onInit: function () {
-                            $('.note-statusbar').hide();
-                        }
-                    }
-                });
+                }));
 
                 $el.summernote('code', html);
             }
@@ -775,15 +842,94 @@
         });
 
         function toggleCommentEdit(el) {
-            let container = $(el).closest('.comment_container')
-            let text = $(container).find('.comment_text')
-            let input = $(container).find('textarea')
-            $(text).hide()
-            $(input).show()
-            $(input).focus()
-            var length = input.val().length;
-            input[0].setSelectionRange(length, length);
+            var $container = $(el).closest('.comment_container');
+            var $text = $container.find('.comment_text');
+            if ($container.find('.comment_editor').length) {
+                return;
+            }
 
+            var raw = $text.attr('data-raw') || '';
+            var isRich = /<\/?[a-z][^>]*>/i.test(raw);
+            var $editor = $('<div class="comment_editor mt-1"></div>');
+            var $input = $('<textarea></textarea>', {
+                name: 'new_comment',
+                rows: 1,
+                'class': 'comment_input w-full text-sm rounded-md border border-primary-200 bg-white px-2 py-1 focus:outline-none resize-none overflow-hidden',
+                'hx-post': $container.attr('data-edit-url'),
+                'hx-trigger': isRich ? 'saveComment' : 'focusout',
+                'hx-swap': 'none',
+            }).val(raw);
+            var original = $input.val();
+            $editor.append($input);
+
+            function destroyEditor() {
+                if (isRich) {
+                    $input.summernote('destroy');
+                }
+                $editor.remove();
+            }
+
+            function closeEditor() {
+                destroyEditor();
+                $text.css('display', '');
+            }
+
+            $input.on('htmx:afterRequest', function (event) {
+                if (!event.originalEvent.detail.successful) {
+                    return;
+                }
+                var textId = '#' + $text.attr('id');
+                destroyEditor();
+                htmx.ajax('GET', window.location.pathname + window.location.search, {
+                    target: textId,
+                    select: textId,
+                    swap: 'outerHTML',
+                });
+                $('#reloadMessagesButton').click();
+            });
+
+            if (isRich) {
+                var $cancel = $('<button type="button" class="px-3 py-1 text-xs rounded-md border border-primary-200 bg-white text-gray-700 hover:bg-primary-50"></button>').text("{% trans 'Cancel'|escapejs %}");
+                var $save = $('<button type="button" class="px-3 py-1 text-xs rounded-md bg-primary-600 text-white hover:bg-primary-700"></button>').text("{% trans 'Save'|escapejs %}");
+                $cancel.on('click', closeEditor);
+                $save.on('click', function () {
+                    var code = $input.summernote('code');
+                    if (code === original) {
+                        closeEditor();
+                        return;
+                    }
+                    $input.val(code);
+                    htmx.trigger($input[0], 'saveComment');
+                });
+                $editor.append($('<div class="flex justify-end gap-2 mt-2"></div>').append($cancel, $save));
+            } else {
+                $input.on('focusout', function (event) {
+                    if ($input.val() === original) {
+                        event.stopImmediatePropagation();
+                        closeEditor();
+                    }
+                }).on('keydown', function (event) {
+                    if (event.key === 'Escape') {
+                        $input.val(original).blur();
+                    } else if (event.key === 'Enter' && !event.shiftKey) {
+                        event.preventDefault();
+                        $input.blur();
+                    }
+                });
+            }
+
+            $text.css('display', 'none').after($editor);
+            htmx.process($input[0]);
+            if (isRich) {
+                $input.summernote(ticketSummernoteOptions({ focus: true }));
+                $input.summernote('code', raw);
+                original = $input.summernote('code');
+            } else {
+                autosizeTicketTextarea($input[0]);
+                $input.focus();
+                var length = $input.val().length;
+                $input[0].setSelectionRange(length, length);
+            }
         }
 
         $(document).ready(function () {
@@ -820,14 +966,6 @@
 
                 $fileInput[0].dispatchEvent(new Event('change', { bubbles: true }));
             });
-
-            $(".attachmentDelete").on("click", function(){
-                $(".swal2-confirm").on("click", function(){
-                    setTimeout(() => {
-                        reloadMessage()
-                    }, 300)
-                })
-            })
         });
     </script>
 {% endblock %}

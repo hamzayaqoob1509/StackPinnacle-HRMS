@@ -5,9 +5,10 @@ horilla/cbv_methods.py
 import json
 import types
 import uuid
+from datetime import timedelta
 from io import BytesIO
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from django import forms, template
 from django.apps import apps
@@ -35,6 +36,7 @@ from django.template import loader
 from django.template.defaultfilters import register
 from django.template.loader import render_to_string
 from django.urls import reverse
+from django.utils import timezone
 from django.utils.datastructures import MultiValueDictKeyError
 from django.utils.functional import lazy
 from django.utils.html import format_html
@@ -49,6 +51,12 @@ from horilla.config import logger
 from horilla.export_safety import safe_cell
 from horilla.horilla_middlewares import _thread_locals
 from horilla.methods import handle_no_permission
+from horilla.week import (  # noqa: F401 (first_day_of_week, week_start re-exported)
+    WEEKDAY_NAMES,
+    first_day_of_week,
+    week_start,
+    weekday_position,
+)
 from horilla_views.templatetags.generic_template_filters import getattribute
 
 FIELD_WIDGET_MAP = {
@@ -66,9 +74,9 @@ FIELD_WIDGET_MAP = {
             "cols": 40,
         }
     ),
-    models.IntegerField: forms.NumberInput(attrs={"class": "oh-input w-100"}),
-    models.FloatField: forms.NumberInput(attrs={"class": "oh-input w-100"}),
-    models.DecimalField: forms.NumberInput(attrs={"class": "oh-input w-100"}),
+    models.IntegerField: forms.NumberInput(attrs={"class": "oh-input w-100", "min": 0}),
+    models.FloatField: forms.NumberInput(attrs={"class": "oh-input w-100", "min": 0}),
+    models.DecimalField: forms.NumberInput(attrs={"class": "oh-input w-100", "min": 0}),
     models.EmailField: forms.EmailInput(attrs={"class": "oh-input w-100"}),
     models.DateField: forms.DateInput(
         attrs={"type": "date", "class": "oh-input w-100"}
@@ -156,6 +164,20 @@ def decorator_with_arguments(decorator):
     return wrapper
 
 
+def unauthenticated_response(request):
+    """
+    Full page refresh for HTMX requests, otherwise redirect to the login page.
+    """
+    if request.headers.get("HX-Request"):
+        return HttpResponse(status=204, headers={"HX-Refresh": "true"})
+    login_url = reverse("login")
+    params = urlencode(request.GET)
+    url = f"{login_url}?next={request.path}"
+    if params:
+        url += f"&{params}"
+    return redirect(url)
+
+
 def login_required(view_func):
     """
     Decorator to check authenticity of users
@@ -165,6 +187,8 @@ def login_required(view_func):
         request = getattr(_thread_locals, "request")
         if not getattr(self, "request", None):
             self.request = request
+        if not request.user.is_authenticated:
+            return unauthenticated_response(request)
         path = request.path
         res = path.split("/", 2)[1].capitalize().replace("-", " ").upper()
         if res == "PMS":
@@ -172,13 +196,6 @@ def login_required(view_func):
         request.session["title"] = res
         if path == "" or path == "/":
             request.session["title"] = "Dashboard".upper()
-        if not request.user.is_authenticated:
-            login_url = reverse("login")
-            params = urlencode(request.GET)
-            url = f"{login_url}?next={request.path}"
-            if params:
-                url += f"&{params}"
-            return redirect(url)
         try:
             func = view_func(self, request, *args, **kwargs)
         except KeyError:
@@ -192,6 +209,88 @@ def login_required(view_func):
         return func
 
     return wrapped_view
+
+
+class EmployeeScopeMixin:
+    """
+    Refuse a write that names an employee the caller may not act on.
+
+    The employee dropdown on these forms is narrowed to the caller's reports
+    only when the form is *rendered*, so a submitted ``employee_id`` was never
+    checked. This checks it on the server, before the form is bound: the caller
+    holds ``scope_perm`` (or, on an update route, ``scope_change_perm``), or
+    every submitted employee is one of their reports (or themselves, with
+    ``scope_include_self``). On an update route it also checks the employee the
+    existing record belongs to. Put it first in the bases, before
+    ``HorillaFormView``.
+    """
+
+    scope_perm = None
+    scope_change_perm = None
+    scope_fields = ("employee_id",)
+    scope_include_self = False
+    scope_instance_field = "employee_id"
+
+    def get_scope_perm(self):
+        if self.kwargs.get("pk"):
+            if self.scope_change_perm:
+                return self.scope_change_perm
+            return (self.scope_perm or "").replace(".add_", ".change_")
+        return self.scope_perm
+
+    def get_scoped_employee_ids(self, request):
+        ids = []
+        if request.method == "POST":
+            for field in self.scope_fields:
+                ids += [value for value in request.POST.getlist(field) if value]
+        pk = self.kwargs.get("pk")
+        model = getattr(self, "model", None)
+        if pk and model is not None and self.scope_instance_field:
+            instance = model.objects.filter(pk=pk).first()
+            owner = getattr(instance, self.scope_instance_field, None)
+            if owner is not None:
+                if hasattr(owner, "all"):
+                    ids += [employee.pk for employee in owner.all()]
+                else:
+                    ids.append(owner.pk)
+        return ids
+
+    def dispatch(self, request, *args, **kwargs):
+        from base.methods import employees_in_scope
+
+        ids = self.get_scoped_employee_ids(request)
+        perm = self.get_scope_perm()
+        if (
+            ids
+            and perm
+            and not employees_in_scope(request, ids, perm, self.scope_include_self)
+        ):
+            return handle_no_permission(request)
+        return super().dispatch(request, *args, **kwargs)
+
+
+class AddOrChangePermissionMixin:
+    """
+    Require ``add_perm`` to create and ``change_perm`` to edit.
+
+    A form view that serves both the create route (no ``pk``) and the update
+    route (``pk``) needs a different permission for each. Without this the
+    class carried ``login_required`` alone, so any signed-in user could write.
+    Put it first in the bases, before ``HorillaFormView``; ``login_required``
+    applied to ``dispatch`` still runs before it.
+    """
+
+    add_perm = None
+    change_perm = None
+
+    def get_required_permission(self):
+        return self.change_perm if self.kwargs.get("pk") else self.add_perm
+
+    def dispatch(self, request, *args, **kwargs):
+        perm = self.get_required_permission()
+        if perm and not request.user.has_perm(perm):
+            return handle_no_permission(request)
+        return super().dispatch(request, *args, **kwargs)
 
 
 @decorator_with_arguments
@@ -235,12 +334,7 @@ def owner_can_enter(
             self.request = request
 
         if not request.user.is_authenticated:
-            login_url = reverse("login")
-            params = urlencode(request.GET)
-            url = f"{login_url}?next={request.path}"
-            if params:
-                url += f"&{params}"
-            return redirect(url)
+            return unauthenticated_response(request)
 
         instance_id = None
         if kwargs:
@@ -273,6 +367,39 @@ def owner_can_enter(
         if can_enter or not employee:
             return function(self, *args, **kwargs)
         return HorillaRedirect(request, message=_("You don't have permission."))
+
+    return _function
+
+
+@decorator_with_arguments
+def allocation_manager_can_enter(function):
+    """
+    Decorator for allocation manager accessibility
+    """
+    from employee.cbv.accessibility import allocation_accessibility
+    from employee.models import Employee
+
+    def _function(request, *args, **kwargs):
+        # The views read ``instance_id`` from the query string in some places
+        # and from the form body in others (the write usually reads the body).
+        # Checking only the first one found let a caller pass the gate with an
+        # employee they may reach and then write to another. Every value
+        # supplied, in either place, has to pass.
+        supplied = [
+            value
+            for value in request.GET.getlist("instance_id")
+            + request.POST.getlist("instance_id")
+            if value
+        ]
+        if not supplied:
+            return handle_no_permission(request)
+        for value in supplied:
+            employee = (
+                Employee.objects.filter(pk=value).first() if value.isdigit() else None
+            )
+            if not allocation_accessibility(request, employee):
+                return handle_no_permission(request)
+        return function(request, *args, **kwargs)
 
     return _function
 
@@ -392,6 +519,74 @@ def paginator_qry(qryset, page_number, records_per_page=50):
     return qryset
 
 
+# A quick date range spanning a calendar week: (label, WEEK, weeks_from_this_week).
+WEEK = "week"
+
+
+def get_quick_date_filters(ranges, fields):
+    """
+    Build (label, onclick attrs) pairs from ranges and (exact, from, to) fields.
+
+    Each range is (label, start_offset, end_offset) in days from today (an
+    end_offset of None means that single day), or (label, WEEK, n) for a
+    whole calendar week: 0 is this week, -1 last week.
+    """
+    exact_field, from_field, to_field = fields
+    today = timezone.localdate()
+
+    def setter(name, value):
+        return (
+            f"$('#applyFilter').closest('form').find('[name={name}]').val('{value}');"
+        )
+
+    filters = []
+    for label, start_offset, end_offset in ranges:
+        if start_offset == WEEK:
+            start = week_start(today) + timedelta(weeks=end_offset)
+            end = start + timedelta(days=6)
+        else:
+            start = today + timedelta(days=start_offset)
+            end = None if end_offset is None else today + timedelta(days=end_offset)
+        steps = []
+        if end is None and exact_field:
+            steps += [setter(from_field, ""), setter(to_field, "")]
+            steps.append(setter(exact_field, start))
+        else:
+            if exact_field:
+                steps.append(setter(exact_field, ""))
+            steps.append(setter(from_field, start))
+            steps.append(setter(to_field, end or start))
+        steps.append("$('#applyFilter').click();")
+        filters.append((label, 'onclick="' + " ".join(steps) + '"'))
+    return filters
+
+
+SINGLE_VALUE_QUERY_PARAMS = {"page", "view_id", "filter_applied", "sortby"}
+
+
+def dedupe_single_value_params(query_dict):
+    """Copy of query_dict keeping only the last value of single-value params."""
+    cleaned = query_dict.copy()
+    for key in list(cleaned.keys()):
+        if key in SINGLE_VALUE_QUERY_PARAMS or key.startswith("dynamic_page"):
+            cleaned[key] = cleaned.getlist(key)[-1]
+    return cleaned
+
+
+def referrer_path(referrer):
+    """
+    The page part of a "referrer" value. Some callers pass the full
+    HTTP_REFERER URL and others a path already, so only drop a scheme and
+    host when there is one: cutting the first three "/"-separated parts off
+    a path leaves just "/".
+    """
+    parts = urlsplit(referrer)
+    if not parts.netloc:
+        return referrer
+    path = parts.path or "/"
+    return f"{path}?{parts.query}" if parts.query else path
+
+
 def saved_filter_path_query(request):
     """
     SavedFilter rows are keyed by the request path that was active when they
@@ -419,14 +614,59 @@ def saved_filter_path_query(request):
     if nav_url:
         path_query |= models.Q(path=nav_url)
 
-    referrer = request.GET.get("referrer", "")
-    if referrer:
-        referrer = "/" + "/".join(referrer.split("/")[3:])
+    referrer = referrer_path(request.GET.get("referrer", ""))
     if referrer:
         app_prefix = "/" + request.path.strip("/").split("/")[0] + "/"
         path_query |= models.Q(referrer=referrer, path__startswith=app_prefix)
 
     return path_query
+
+
+def apply_default_saved_filter(request, query_dict, filter_class):
+    """
+    The filter a list or card view should use: `query_dict`, with the
+    user's default saved filter applied when the request doesn't filter.
+
+    A view opened from its nav bar gets the nav's blank filter form, flagged
+    with "default_filter" on that first load only, so "Clear all" still
+    shows everything. A view loaded with no querystring gets it too.
+    The default is read from the saved urlencode, which keeps every value
+    of a multi-value field. The flag itself is dropped.
+    """
+    from django.http import QueryDict
+
+    from base.methods import eval_validate
+    from horilla_views.models import SavedFilter
+
+    first_load = not query_dict or query_dict.get("default_filter")
+    if "default_filter" in query_dict:
+        query_dict = query_dict.copy()
+        del query_dict["default_filter"]
+    fields = set(filter_class.base_filters) | {"search", "search_field"}
+    if not first_load or any(
+        value not in ("", "unknown")
+        for key in fields
+        for value in query_dict.getlist(key)
+    ):
+        return query_dict
+
+    default_filter = SavedFilter.objects.filter(
+        saved_filter_path_query(request),
+        created_by=request.user,
+        is_default=True,
+    ).first()
+    if not default_filter:
+        return query_dict
+    if default_filter.urlencode:
+        saved = QueryDict(default_filter.urlencode)
+    else:
+        saved = QueryDict("", mutable=True)
+        for key, value in eval_validate(default_filter.filter).items():
+            saved[key] = value
+    query_dict = query_dict.copy()
+    for key in fields & set(saved):
+        query_dict.setlist(key, saved.getlist(key))
+    return query_dict
 
 
 def get_short_uuid(length: int, prefix: str = "hlv"):
@@ -480,6 +720,38 @@ def getmodelattribute(value: models.Model, attr: str):
     return result
 
 
+def weekday_sort_key(model, sort_key: str):
+    """
+    For a sort key that ends on a day-of-week choice field, return a function
+    giving each stored value's place in the week (from first_day_of_week()),
+    so the column sorts Mon, Tue, ... Sun rather than alphabetically.
+    Returns None for any other sort key.
+
+    Day-of-week fields store either the day's name ("monday", as on
+    EmployeeShiftDay.day) or "0" to "6" with Monday = 0 (WEEK_DAYS).
+    """
+    field = None
+    for part in sort_key.split("__"):
+        try:
+            field = model._meta.get_field(part)
+        except (AttributeError, FieldDoesNotExist):
+            return None
+        model = field.related_model
+    keys = {str(key).lower() for key, _label in getattr(field, "flatchoices", [])}
+    if keys == set(WEEKDAY_NAMES):
+        days = {name: number for number, name in enumerate(WEEKDAY_NAMES)}
+    elif keys == {str(number) for number in range(7)}:
+        days = {str(number): number for number in range(7)}
+    else:
+        return None
+
+    def position(value):
+        number = days.get(str(value).lower())
+        return 7 if number is None else weekday_position(number)
+
+    return position
+
+
 def sortby(
     query_dict, queryset, key: str, page: str = "page", is_first_sort: bool = False
 ):
@@ -508,16 +780,27 @@ def sortby(
         none_ids = list(none_queryset.values_list("id", flat=True))
         queryset = queryset.exclude(id__in=none_ids)
 
+    weekday = weekday_sort_key(model, sort_key)
+
     def _sortby(object):
         result = getattribute(object, attr=sort_key)
         if result is None:
             none_ids.append(object.pk)
+        elif weekday:
+            result = weekday(result)
         elif isinstance(result, models.Model):
             result = str(result)
+        if isinstance(result, str):
+            result = result.lower()
         return result
 
     order = not reverse
-    current_page = query_dict.get(page)
+    page_params = [query_dict.get(page)] + [
+        f"{key}={query_dict.get(key)}"
+        for key in sorted(query_dict)
+        if key.startswith("dynamic_page")
+    ]
+    current_page = "|".join(filter(None, page_params)) or None
     if current_page or is_first_sort:
         order = not order
         if reverse_object.page == current_page and not is_first_sort:
@@ -552,13 +835,23 @@ SAVED_FILTER_CACHE_VOLATILE_PARAMS = {
     "nav_url",
     "page",
     "view_id",
+    "field",
+    "nested_fields",
+    "default_filter",
 }
 
 
-def saved_filter_cache_key(request):
+def saved_filter_cache_key(request, path=None):
     """
     Cache key for a request's "last search/filter" on a HorillaListView /
     HorillaCardView page.
+
+    `path` lets a *different* view (e.g. the paired HorillaNavView, whose
+    own path never matches the list's) compute the exact key that list
+    view would have written its cache entry under - see
+    HorillaNavView._effective_get_params's nested-fields fallback.
+    Defaults to this request's own path, unchanged for every existing
+    caller.
 
     Keying on request.path alone collides whenever the same URL embeds more
     than one independent list in a single session - e.g. every pipeline
@@ -587,8 +880,19 @@ def saved_filter_cache_key(request):
         if key not in SAVED_FILTER_CACHE_VOLATILE_PARAMS
     )
     return (
-        request.session.session_key + request.path + urlencode(identity_params) + "cbv"
+        request.session.session_key
+        + (path if path is not None else request.path)
+        + urlencode(identity_params)
+        + "cbv"
     )
+
+
+def nested_group_by_cache_key(session_key, path):
+    """
+    Cache key for a list view's last "Grouped by" selection (nested_fields),
+    remembered per session+path with no identity_params folded in at all.
+    """
+    return f"{session_key}{path}nested-group-by"
 
 
 def update_saved_filter_cache(request, cache):
@@ -631,11 +935,40 @@ def get_field_class_map(model_class: models.Model, bulk_update_fields: list) -> 
     return field_class_map
 
 
+def hide_self_only_employee_field(form, request):
+    """
+    Hide the employee field when its only choice is the logged-in user.
+
+    Parameters:
+        form: The form about to be rendered.
+        request: The current HttpRequest.
+
+    Returns:
+        None
+    """
+    field = form.fields.get("employee_id")
+    employee = getattr(getattr(request, "user", None), "employee_get", None)
+    if (
+        field is None
+        or employee is None
+        or field.widget.is_hidden
+        or not isinstance(field, forms.ModelChoiceField)
+        or isinstance(field, forms.ModelMultipleChoiceField)
+    ):
+        return
+    choices = list(field.queryset[:2])
+    if len(choices) != 1 or choices[0] != employee:
+        return
+    field.widget = forms.HiddenInput()
+    field.initial = employee.pk
+
+
 def structured(self):
     """
     Render the form fields as HTML table rows with Bootstrap styling.
     """
     request = getattr(_thread_locals, "request", None)
+    hide_self_only_employee_field(self, request)
     context = {
         "form": self,
         "request": request,

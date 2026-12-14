@@ -654,6 +654,13 @@ class AttendanceActivityFilter(HorillaFilterSet):
         )
 
 
+ATTENDANCE_STATUS_CHOICES = [
+    ("on_time", _("On Time")),
+    ("late_come", _("Late Arrival")),
+    ("early_out", _("Early Departure")),
+]
+
+
 class AttendanceFilters(HorillaFilterSet):
     """
     Filter set class for Attendance model
@@ -727,17 +734,16 @@ class AttendanceFilters(HorillaFilterSet):
         empty_label=None,
         widget=forms.RadioSelect,
     )
-    # Mirrors the "On Time" dashboard KPI's own definition (attendance/
-    # dashboard.py::attendance_kpi_data): an attendance has no "on time"
-    # column of its own, it's only ever the absence of a "late_come"
-    # AttendanceLateComeEarlyOut record for that day -- so this has to be
-    # a method filter rather than a plain field lookup.
-    attendance_on_time = django_filters.ChoiceFilter(
-        method="filter_on_time",
-        label=_("On Time?"),
-        choices=[("", _("Any")), (True, _("Yes")), (False, _("No"))],
-        empty_label=None,
-        widget=forms.RadioSelect,
+    # Same label and choices as the Employees page's Attendance Status
+    # filter. An attendance has no status column of its own: it's late or
+    # early when it has that AttendanceLateComeEarlyOut record, and on time
+    # (as the dashboard's "On Time" KPI counts it) when it has no
+    # "late_come" record -- so this has to be a method filter.
+    attendance_status = django_filters.ChoiceFilter(
+        method="filter_status",
+        label=_("Attendance Status"),
+        choices=ATTENDANCE_STATUS_CHOICES,
+        widget=forms.Select(attrs={"class": "oh-select oh-select-2 w-100"}),
     )
 
     # HorillaFilterSet.ajax_fields (generic AJAX-loaded combobox mechanism,
@@ -900,16 +906,16 @@ class AttendanceFilters(HorillaFilterSet):
             id__in=[attendance.id for attendance in filtered_attendance]
         )
 
-    def filter_on_time(self, queryset, name, value):
+    def filter_status(self, queryset, name, value):
         """
-        Same "on time" definition as attendance_kpi_data's `on_time =
-        present_today - late_come`: an attendance counts as on time as
-        long as it isn't also tagged with a "late_come" record.
+        "on_time" uses attendance_kpi_data's definition (`on_time =
+        present_today - late_come`): an attendance counts as on time as
+        long as it isn't also tagged with a "late_come" record. The other
+        choices are the AttendanceLateComeEarlyOut type itself.
         """
-        is_on_time = str(value) == "True"
-        if is_on_time:
+        if value == "on_time":
             return queryset.exclude(late_come_early_out__type="late_come")
-        return queryset.filter(late_come_early_out__type="late_come")
+        return queryset.filter(late_come_early_out__type=value)
 
     def _build_custom_filter_fields(self):
         """
@@ -1312,33 +1318,73 @@ def get_present_on(queryset, _name, value):
     return queryset.filter(employee_attendances__attendance_date=value).distinct()
 
 
-def get_expected_to_check_in(queryset, _name, value):
+def get_checked_in_on(queryset, _name, value):
     """
-    Employees still expected to check in on ``value`` -- i.e. those with no
-    attendance record for that date who also aren't on approved leave that
-    date. Mirrors the dashboard's "Expected to Check In" KPI (see
-    base/dashboard.py::dashboard_kpi_data), so the card links here.
+    Employees with an attendance record on ``value`` who are not on a full-day
+    approved leave that date. Backs the dashboard's "Checked In Today" KPI; a
+    half-day leave with attendance still counts as checked in.
     """
     from django.db.models import Q
 
+    from leave.models import LeaveRequest
+
+    half_day_q = Q(
+        start_date=value, start_date_breakdown__in=["first_half", "second_half"]
+    ) | Q(end_date=value, end_date_breakdown__in=["first_half", "second_half"])
+    full_day_leave_ids = (
+        LeaveRequest.objects.filter(
+            status__in=["approved", "cancel_requested"], start_date__lte=value
+        )
+        .filter(Q(end_date__gte=value) | Q(end_date__isnull=True, start_date=value))
+        .exclude(half_day_q)
+        .values_list("employee_id", flat=True)
+    )
+    return (
+        queryset.filter(employee_attendances__attendance_date=value)
+        .exclude(id__in=full_day_leave_ids)
+        .distinct()
+    )
+
+
+def get_not_present_on(queryset, _name, value):
+    """
+    Inverse of get_present_on -- active employees with no attendance record
+    for ``value``. Backs the dashboard's "Offline" KPI card drill-down.
+    """
+    return queryset.exclude(employee_attendances__attendance_date=value).distinct()
+
+
+def get_expected_to_check_in(queryset, _name, value):
+    """
+    Employees still expected to check in on ``value`` -- i.e. those with a
+    shift, no attendance record for that date, no approved leave that date,
+    and a working day on the roster. Mirrors the dashboard's "Expected to
+    Check In" KPI (see base/dashboard.py::dashboard_kpi_data), so the card
+    links here.
+    """
+    from django.db.models import Q
+
+    from base.methods import off_employee_ids
     from leave.models import LeaveRequest
 
     present_ids = Attendance.objects.filter(attendance_date=value).values_list(
         "employee_id", flat=True
     )
     on_leave_ids = (
-        LeaveRequest.objects.filter(status="approved", start_date__lte=value)
+        LeaveRequest.objects.filter(
+            status__in=["approved", "cancel_requested"], start_date__lte=value
+        )
         .filter(Q(end_date__gte=value) | Q(end_date__isnull=True, start_date=value))
         .values_list("employee_id", flat=True)
     )
-    return queryset.exclude(id__in=present_ids).exclude(id__in=on_leave_ids).distinct()
-
-
-ATTENDANCE_STATUS_CHOICES = [
-    ("on_time", _("On Time")),
-    ("late_come", _("Late Arrival")),
-    ("early_out", _("Early Departure")),
-]
+    candidates = (
+        queryset.filter(employee_work_info__shift_id__isnull=False)
+        .exclude(id__in=present_ids)
+        .exclude(id__in=on_leave_ids)
+        .distinct()
+    )
+    off_ids = off_employee_ids(candidates.values_list("id", flat=True), value)
+    return candidates.exclude(id__in=off_ids)
 
 
 def filter_attendance_status(self, queryset, _name, value):
@@ -1357,32 +1403,48 @@ def filter_attendance_status(self, queryset, _name, value):
     EmployeeFilter below -- unlike the plain functions above, which
     django-filter calls as f(queryset, name, value) with no self.
     """
-    on_date = (self.data or {}).get("present_on") or None
+    data = self.data or {}
+    start = data.get("present_from") or data.get("present_on") or None
+    end = data.get("present_to") or start
+
+    late = AttendanceLateComeEarlyOut.objects.filter(type=value)
+    if start:
+        late = late.filter(attendance_id__attendance_date__range=(start, end))
 
     if value == "on_time":
-        # On time == attended, and not flagged late for that attendance.
-        # Mirrors the chart, which derives its On Time bar the same way:
-        # total attendance minus the late-come rows (see generate_data_set
-        # in attendance/views/dashboard.py).
-        present = (
-            queryset.filter(employee_attendances__attendance_date=on_date)
-            if on_date
-            else queryset.filter(employee_attendances__isnull=False)
+        # On time == has an attendance in scope that is not flagged late.
+        # Mirrors the dashboard chart, which counts employees the same way
+        # (generate_data_set with unit=employees).
+        attendances = Attendance.objects.all()
+        if start:
+            attendances = attendances.filter(attendance_date__range=(start, end))
+        late_attendance_ids = AttendanceLateComeEarlyOut.objects.filter(
+            type="late_come"
+        ).values_list("attendance_id", flat=True)
+        ids = attendances.exclude(id__in=late_attendance_ids).values_list(
+            "employee_id", flat=True
         )
-        late = AttendanceLateComeEarlyOut.objects.filter(type="late_come")
-        if on_date:
-            late = late.filter(attendance_id__attendance_date=on_date)
-        return present.exclude(
-            id__in=late.values_list("employee_id", flat=True)
-        ).distinct()
+        return queryset.filter(id__in=ids).distinct()
 
-    lookups = {"late_come_early_out__type": value}
-    if on_date:
-        lookups["late_come_early_out__attendance_id__attendance_date"] = on_date
-    return queryset.filter(**lookups).distinct()
+    return queryset.filter(id__in=late.values_list("employee_id", flat=True)).distinct()
+
+
+def filter_present_range(self, queryset, _name, value):
+    """Employees with an attendance record between present_from and present_to."""
+    end = (self.data or {}).get("present_to") or value
+    return queryset.filter(
+        employee_attendances__attendance_date__range=(value, end)
+    ).distinct()
+
+
+def filter_present_to(self, queryset, _name, value):
+    """present_to only closes the range; present_from does the filtering."""
+    return queryset
 
 
 EmployeeFilter.filter_attendance_status = filter_attendance_status
+EmployeeFilter.filter_present_range = filter_present_range
+EmployeeFilter.filter_present_to = filter_present_to
 
 
 og_init = EmployeeFilter.__init__
@@ -1407,6 +1469,36 @@ def online_init(self, *args, **kwargs):
     )
     self.filters["present_on"] = present_field
     self.form.fields["present_on"] = present_field.field
+    present_from_field = django_filters.DateFilter(
+        label=_("Present From"),
+        method="filter_present_range",
+        widget=forms.DateInput(attrs={"type": "date", "class": "oh-input w-100"}),
+    )
+    present_from_field.parent = self
+    self.filters["present_from"] = present_from_field
+    self.form.fields["present_from"] = present_from_field.field
+    present_to_field = django_filters.DateFilter(
+        label=_("Present To"),
+        method="filter_present_to",
+        widget=forms.DateInput(attrs={"type": "date", "class": "oh-input w-100"}),
+    )
+    present_to_field.parent = self
+    self.filters["present_to"] = present_to_field
+    self.form.fields["present_to"] = present_to_field.field
+    checked_in_field = django_filters.DateFilter(
+        label=_("Checked In On"),
+        method=get_checked_in_on,
+        widget=forms.DateInput(attrs={"type": "date", "class": "oh-input w-100"}),
+    )
+    self.filters["checked_in_on"] = checked_in_field
+    self.form.fields["checked_in_on"] = checked_in_field.field
+    not_present_field = django_filters.DateFilter(
+        label=_("Not Present On"),
+        method=get_not_present_on,
+        widget=forms.DateInput(attrs={"type": "date", "class": "oh-input w-100"}),
+    )
+    self.filters["not_present_on"] = not_present_field
+    self.form.fields["not_present_on"] = not_present_field.field
     expected_check_in_field = django_filters.DateFilter(
         label=_("Expected to Check In"),
         method=get_expected_to_check_in,

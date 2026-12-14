@@ -12,8 +12,48 @@ $(function () {
             my: "right top+8",
             at: "right bottom",
             collision: "flipfit"
+        },
+        // jQuery UI also opens a tooltip on focusin, and that one only closes on
+        // focusout. When a dialog (SweetAlert, modal) closes it hands focus back
+        // to the button that opened it, so the tooltip popped up with the mouse
+        // long gone and then stayed - piling up as other buttons were hovered.
+        // Keep focus tooltips for real keyboard focus (:focus-visible) only.
+        open: function (event) {
+            var original = event && event.originalEvent;
+            // event.target is the document here; the focused element is the native event's target.
+            var el = original && original.target;
+            if (
+                original &&
+                original.type === "focusin" &&
+                el &&
+                typeof el.matches === "function" &&
+                !el.matches(":focus-visible")
+            ) {
+                setTimeout(function () {
+                    $(el).trigger("focusout");
+                }, 0);
+            }
         }
     });
+    // A tooltip closes on mouseleave, and an element that is replaced under the cursor (a list redrawn, a row
+    // re-rendered, a modal swapped) never gets one: its tooltip stays on the page for good ("Drag to reorder" left
+    // hanging over the pipeline stages). After the DOM changes, drop every tooltip whose element is gone.
+    var orphanTimer = null;
+    function sweepOrphanTooltips() {
+        orphanTimer = null;
+        document.querySelectorAll(".ui-tooltip").forEach(function (tip) {
+            var owner = tip.id ? document.querySelector('[aria-describedby~="' + tip.id + '"]') : null;
+            if (!owner) tip.remove();
+        });
+    }
+    new MutationObserver(function (mutations) {
+        for (var i = 0; i < mutations.length; i++) {
+            if (mutations[i].removedNodes.length) {
+                if (orphanTimer === null) orphanTimer = setTimeout(sweepOrphanTooltips, 60);
+                return;
+            }
+        }
+    }).observe(document.body, { childList: true, subtree: true });
     var scrollSettleTimer = null;
 
     document.addEventListener(
@@ -31,21 +71,6 @@ $(function () {
         },
         true
     );
-});
-
-Toast = Swal.mixin({
-    toast: true,
-    icon: "success",
-    title: "General Title",
-    animation: true,
-    position: "top-right",
-    showConfirmButton: false,
-    timer: 3000,
-    timerProgressBar: true,
-    didOpen: (toast) => {
-        toast.addEventListener("mouseenter", Swal.stopTimer);
-        toast.addEventListener("mouseleave", Swal.resumeTimer);
-    },
 });
 
 async function loadComponent(elementId, path) {
@@ -788,7 +813,7 @@ $(document).on("htmx:afterSettle", function (event) {
     }
 });
 
-$(".oh-password-input--toggle").on("click", function (e) {
+function togglePasswordVisibility(e) {
     e.preventDefault();
 
     const $toggle = $(this);
@@ -805,6 +830,18 @@ $(".oh-password-input--toggle").on("click", function (e) {
         $showIcon.removeClass("hidden");
         $hideIcon.addClass("hidden");
     }
+}
+
+// Toggles present at load are bound directly, as before.
+$(".oh-password-input--toggle").on("click", togglePasswordVisibility);
+
+// A form swapped in later (the change-password page opens in place) has no direct
+// binding, so its eye button did nothing. Those are handled here -- but not any toggle
+// that already has its own click handler, or it would flip twice.
+$(document).on("click", ".oh-password-input--toggle", function (e) {
+    var events = $._data(this, "events");
+    if (events && events.click) return;
+    togglePasswordVisibility.call(this, e);
 });
 
 $(".oh-modal__close").on("click", function () {

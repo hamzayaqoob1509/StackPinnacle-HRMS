@@ -93,6 +93,17 @@
             },
         };
     </script>
+    {% trans "Choose or Drop a File Here" as hz_drop_single %}
+    {% trans "Choose or Drop Files Here" as hz_drop_multiple %}
+    {% trans "Remove" as hz_drop_remove %}
+    <script>
+        window.HZ_FILE_DROP_I18N = {
+            single: "{{ hz_drop_single|escapejs }}",
+            multiple: "{{ hz_drop_multiple|escapejs }}",
+            remove: "{{ hz_drop_remove|escapejs }}"
+        };
+    </script>
+    <script src="/static/horilla_theme/assets/js/file_dropzone.js?v=1" defer></script>
 </head>
 
 <script src="{% static '/jquery/jquery.min.js' %}"></script>
@@ -137,9 +148,6 @@
             </h2>
             {% if candidate.recruitment_id %}
                 <div class="flex items-center gap-3 mt-2">
-                    <div class="w-9 h-9 shrink-0 rounded-full bg-primary-200 text-primary-800 flex items-center justify-center font-bold text-xs">
-                        {{ candidate.recruitment_id.title|title_initials }}
-                    </div>
                     <p class="text-sm text-dark-100">
                         {% trans "A few extra questions for" %}
                         <span class="font-semibold text-dark-200">{{ candidate.recruitment_id.title }}</span>
