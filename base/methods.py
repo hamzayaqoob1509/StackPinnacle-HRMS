@@ -1847,6 +1847,15 @@ def check_chart_permission(request, charts):
     return [chart for chart in charts if has_chart_access(chart[0])]
 
 
+# What a PDF link callback returns to refuse a resource: a 1x1 transparent GIF.
+# xhtml2pdf treats an empty or None result as "no opinion" and loads the
+# original URI itself -- fetching http(s) over the network or opening a local
+# path -- so a refusal has to be a harmless resource of its own.
+PDF_REFUSED_URI = (
+    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+)
+
+
 def pdf_link_callback(uri, rel=None):
     """
     Decide what xhtml2pdf may load for an image or stylesheet in a document.
@@ -1854,10 +1863,10 @@ def pdf_link_callback(uri, rel=None):
     Media and static URLs become files on disk, so no HTTP request is needed.
     That includes absolute ones ("https://<our host>/media/..."), which some
     templates build from the request's protocol and host: only the path is
-    read. data: URIs pass through. Nothing else is loaded, and the server
-    never makes an HTTP request: a document is partly user-authored, and a
-    hostname can point at the server's own metadata endpoint or an internal
-    service, whatever its name looks like.
+    read. data: URIs pass through. Anything else gets PDF_REFUSED_URI, and the
+    server never makes an HTTP request: a document is partly user-authored,
+    and a hostname can point at the server's own metadata endpoint or an
+    internal service, whatever its name looks like.
     """
     if uri.startswith("data:"):
         return uri
@@ -1868,7 +1877,7 @@ def pdf_link_callback(uri, rel=None):
     elif not parsed.scheme and not parsed.netloc:
         path = uri.split("?", 1)[0].split("#", 1)[0]
     else:
-        return ""
+        return PDF_REFUSED_URI
 
     for url_prefix, root in (
         (settings.MEDIA_URL, settings.MEDIA_ROOT),
@@ -1876,13 +1885,16 @@ def pdf_link_callback(uri, rel=None):
     ):
         if url_prefix and root and path.startswith(url_prefix):
             root = os.path.realpath(str(root))
-            file_path = os.path.realpath(
-                os.path.join(root, unquote(path[len(url_prefix) :]))
-            )
+            try:
+                file_path = os.path.realpath(
+                    os.path.join(root, unquote(path[len(url_prefix) :]))
+                )
+            except ValueError:  # an embedded null byte
+                return PDF_REFUSED_URI
             if file_path.startswith(root + os.sep) and os.path.isfile(file_path):
                 return file_path
-            return ""
-    return ""
+            return PDF_REFUSED_URI
+    return PDF_REFUSED_URI
 
 
 def html_to_pdf(html):

@@ -1157,12 +1157,14 @@ PDF_FONT_STATIC_PATH = "payroll/fonts/Poppins_Regular.ttf"
 def _pdf_link_callback(uri: str, rel: str):
     """Map a template URI to an absolute filesystem path for xhtml2pdf.
 
-    Returns "" when it cannot be resolved -- xhtml2pdf then skips the
-    resource rather than failing the whole document, which is the right trade
-    for a logo or a webfont. An absolute http(s) URL is read only for its
-    media or static path; nothing is fetched over the network and no file
-    outside media or static is opened, because a hostname can point at the
-    server's own metadata endpoint or an internal service.
+    Returns PDF_REFUSED_URI (a blank pixel) when it cannot be resolved -- the
+    resource is left out rather than failing the whole document, which is
+    the right trade for a logo or a webfont. Not "": xhtml2pdf takes an
+    empty answer as "no opinion" and loads the original URI itself. An
+    absolute http(s) URL is read only for its media or static path; nothing
+    is fetched over the network and no file outside media or static is
+    opened, because a hostname can point at the server's own metadata
+    endpoint or an internal service.
     """
     import os as _os
     from urllib.parse import unquote as _unquote
@@ -1171,13 +1173,15 @@ def _pdf_link_callback(uri: str, rel: str):
     from django.conf import settings as _settings
     from django.contrib.staticfiles import finders as _finders
 
+    from base.methods import PDF_REFUSED_URI
+
     if uri.startswith("data:"):
         return uri
     parsed = _urlparse(uri)
     if parsed.scheme in ("http", "https"):
         uri = parsed.path
     elif parsed.scheme or parsed.netloc:
-        return ""
+        return PDF_REFUSED_URI
     uri = _unquote(uri.split("?", 1)[0].split("#", 1)[0])
 
     static_url = getattr(_settings, "STATIC_URL", "") or ""
@@ -1210,7 +1214,7 @@ def _pdf_link_callback(uri: str, rel: str):
                 return candidate
     except Exception:
         logger.exception("PDF resource could not be resolved: %s", uri)
-    return ""
+    return PDF_REFUSED_URI
 
 
 def export_pdf(
@@ -1420,12 +1424,24 @@ def export_pdf(
             },
         )
 
+        # The chart PNGs and the company logo are referenced by filesystem
+        # path, outside media and static, so _pdf_link_callback would refuse
+        # them. Allow exactly the paths this function put in the template.
+        own_files = set(tmp_paths)
+        if logo_path:
+            own_files.add(logo_path)
+
+        def link_callback(uri, rel):
+            if uri in own_files:
+                return uri
+            return _pdf_link_callback(uri, rel)
+
         buf = BytesIO()
         # Without a link_callback, xhtml2pdf cannot resolve the @font-face
         # URI in the template and silently falls back to Helvetica -- a
         # base-14 face with no coverage outside Latin, so non-Latin employee
         # names render as black boxes.
-        result = pisa.CreatePDF(src=html, dest=buf, link_callback=_pdf_link_callback)
+        result = pisa.CreatePDF(src=html, dest=buf, link_callback=link_callback)
         if result.err:
             raise RuntimeError(f"PDF generation failed ({result.err})")
     finally:

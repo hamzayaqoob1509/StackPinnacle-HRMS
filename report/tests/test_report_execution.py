@@ -1306,6 +1306,7 @@ class PdfFontEmbeddingTests(TestCase):
             self.assertIsInstance(_pdf_link_callback(uri, ""), str)
 
     def test_link_callback_fetches_nothing_and_stays_in_media(self):
+        from base.methods import PDF_REFUSED_URI
         from report.export import _pdf_link_callback
 
         for uri in (
@@ -1316,7 +1317,64 @@ class PdfFontEmbeddingTests(TestCase):
             "/media/../../etc/passwd",
             "/static/../../etc/passwd",
         ):
-            self.assertEqual(_pdf_link_callback(uri, ""), "", uri)
+            self.assertEqual(_pdf_link_callback(uri, ""), PDF_REFUSED_URI, uri)
+
+    # An odd size the refusal pixel (1 x 1) can never have, so finding it in
+    # the PDF proves the real file was drawn.
+    IMAGE_SIZE = 23
+
+    def _png_bytes(self):
+        from io import BytesIO
+
+        from PIL import Image
+
+        buf = BytesIO()
+        size = (self.IMAGE_SIZE, self.IMAGE_SIZE)
+        Image.new("RGB", size, (200, 30, 30)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _drew_the_image(self, body):
+        return f"/Width {self.IMAGE_SIZE}".encode() in body
+
+    def test_pdf_draws_its_charts(self):
+        """
+        Charts are written to temporary files and referenced by filesystem
+        path. The link callback refused every path outside media and static,
+        so each chart came out as an empty box with no error.
+        """
+        from unittest.mock import patch
+
+        from report.export import export_pdf
+
+        payload = {
+            **self._payload(),
+            "charts": [{"id": "headcount", "title": "Headcount"}],
+        }
+        with patch(
+            "report.chart_render.render_chart_png", return_value=self._png_bytes()
+        ):
+            body = export_pdf(payload, filename="f.pdf", meta={}).content
+        self.assertTrue(self._drew_the_image(body))
+
+    def test_pdf_draws_the_company_logo(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from report.export import export_pdf
+
+        logo = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+        try:
+            logo.write(self._png_bytes())
+            logo.close()
+            with patch(
+                "report.export._company_from_meta",
+                return_value={"name": "Acme", "logo_path": logo.name},
+            ):
+                body = export_pdf(self._payload(), filename="f.pdf", meta={}).content
+        finally:
+            os.remove(logo.name)
+        self.assertTrue(self._drew_the_image(body))
 
 
 class ExportLabelTranslationTests(TestCase):
