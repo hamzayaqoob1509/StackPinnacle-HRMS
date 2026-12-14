@@ -9,6 +9,7 @@ pay that is due once it does.
 
 from datetime import date, timedelta
 from unittest import expectedFailure
+from unittest import skip as _skip
 from unittest.mock import patch
 
 from django.test import TestCase
@@ -21,7 +22,6 @@ from payroll.methods.contract_periods import contracts_in_period
 from payroll.models.models import Contract, Payslip
 from payroll.scheduler import generate_payslips
 from payroll.tests.factories_payroll import make_allowance, make_deduction
-from unittest import skip as _skip
 
 COMPANY_FORMULA = (
     "Asserts Horilla's working-day salary formula; this HRMS pays monthly salaries "
@@ -60,7 +60,11 @@ class ContractFixture(TestCase):
         )
 
     def run_period(self, start=START, end=END):
-        generate_payslips(Employee.objects.filter(pk=self.employee.pk), start, end)
+        # No attendance is set up here, so with "Deduct absent days in
+        # payslips" on every day would be absent. These tests are about how
+        # contracts split the period; run them with absent days not deducted.
+        with patch("payroll.scheduler.attendance_summaries", return_value={}):
+            generate_payslips(Employee.objects.filter(pk=self.employee.pk), start, end)
         return list(
             Payslip.objects.filter(employee_id=self.employee).order_by("start_date")
         )
@@ -144,7 +148,8 @@ class ContractPeriodEdgeCases(ContractFixture):
 
     # --- one contract replaced by another ----------------------------------------------------
 
-    @_skip(COMPANY_FORMULA)
+    # Several contracts split the period: each pays its fraction of the month,
+    # which the company rule and Horilla agree on.
     def test_a_new_contract_the_day_after_the_old_one_ends_pays_each_its_own_days(self):
         self.contract("Old", START, day(15), 30000.0)
         self.contract("New", day(16), None, 45000.0)
@@ -157,7 +162,8 @@ class ContractPeriodEdgeCases(ContractFixture):
         expected = self.due(30000.0, START, day(15)) + self.due(45000.0, day(16), END)
         self.assertAlmostEqual(self.paid(slips), expected, places=2)
 
-    @_skip(COMPANY_FORMULA)
+    # Several contracts split the period: each pays its fraction of the month,
+    # which the company rule and Horilla agree on.
     def test_a_gap_between_two_contracts_is_not_paid(self):
         self.contract("Old", START, day(15), 30000.0)
         self.contract("New", day(20), None, 45000.0)
@@ -169,7 +175,8 @@ class ContractPeriodEdgeCases(ContractFixture):
         expected = self.due(30000.0, START, day(15)) + self.due(45000.0, day(20), END)
         self.assertAlmostEqual(self.paid(slips), expected, places=2)
 
-    @_skip(COMPANY_FORMULA)
+    # Several contracts split the period: each pays its fraction of the month,
+    # which the company rule and Horilla agree on.
     def test_overlapping_contracts_pay_each_day_once(self):
         """The later contract takes over on its start date; the overlap is paid at its wage."""
         self.contract("Old", START, day(20), 30000.0)
@@ -182,7 +189,8 @@ class ContractPeriodEdgeCases(ContractFixture):
         expected = self.due(30000.0, START, day(15)) + self.due(45000.0, day(16), END)
         self.assertAlmostEqual(self.paid(slips), expected, places=2)
 
-    @_skip(COMPANY_FORMULA)
+    # Several contracts split the period: each pays its fraction of the month,
+    # which the company rule and Horilla agree on.
     def test_three_contracts_in_one_period_each_get_their_own_slice(self):
         self.contract("One", START, day(10), 31000.0)
         self.contract("Two", day(11), day(20), 62000.0)
@@ -195,6 +203,31 @@ class ContractPeriodEdgeCases(ContractFixture):
             + self.due(31000.0, day(21), END)
         )
         self.assertAlmostEqual(self.paid(slips), expected, places=2)
+
+    def test_a_split_february_adds_up_to_one_salary(self):
+        # Charging each part for the other part's days at salary x 12 / 365
+        # paid 107.9 % of a February salary; in a 31-day month, 98.1 %.
+        for start, end, split in (
+            (date(2024, 2, 1), date(2024, 2, 29), date(2024, 2, 15)),
+            (date(2023, 2, 1), date(2023, 2, 28), date(2023, 2, 15)),
+            (START, END, day(16)),
+            (date(2024, 4, 1), date(2024, 4, 30), date(2024, 4, 16)),
+        ):
+            with self.subTest(month=start):
+                Contract.objects.filter(employee_id=self.employee).delete()
+                Payslip.objects.filter(employee_id=self.employee).delete()
+                self.contract("Old", start, split - timedelta(days=1), 36500.0)
+                self.contract("Raise", split, None, 36500.0)
+                slips = self.run_period(start, end)
+                self.assertEqual(len(slips), 2)
+                self.assertAlmostEqual(self.paid(slips), 36500.0, places=1)
+
+    def test_a_single_joiner_keeps_the_company_rule(self):
+        # Only a split month is prorated by days: one contract starting
+        # mid-month still earns salary - days before it x salary x 12 / 365.
+        self.contract("Joiner", day(16), None, 36500.0)
+        slips = self.run_period()
+        self.assertAlmostEqual(self.paid(slips), 36500.0 - 15 * 1200.0, places=2)
 
     def test_running_a_changeover_period_twice_does_not_duplicate_payslips(self):
         self.contract("Old", START, day(15), 30000.0)
@@ -325,7 +358,8 @@ class BatchRunOnEachContract(ContractFixture):
             batch,
         )
 
-    @_skip(COMPANY_FORMULA)
+    # Several contracts split the period: each pays its fraction of the month,
+    # which the company rule and Horilla agree on.
     def test_a_changeover_gives_one_payslip_per_contract_in_the_batch(self):
         self.contract("First Half", day(1, 4), day(15, 4), 3000.0)
         self.contract("Second Half", day(16, 4), None, 6000.0)
@@ -361,6 +395,24 @@ class BatchRunOnEachContract(ContractFixture):
         self.assertAlmostEqual(
             slips[1].basic_pay, 3000.0 - 200.0, places=2
         )  # 6,000 / 30 a day
+
+    def test_an_unpaid_day_in_one_contract_costs_that_contracts_company_rate(self):
+        # The company rule: an unpaid day costs salary x 12 / 365.
+        self.contract("First Half", day(1, 4), day(15, 4), 36500.0)
+        self.contract("Second Half", day(16, 4), None, 73000.0)
+
+        def summary(first, last):
+            days = (last - first).days + 1
+            return {
+                **_slice_summary(days - 1),
+                "absent": 1,
+                "paid_days": days - 1,
+                "unpaid_days": 1,
+            }
+
+        slips, _batch = self.run_batch(day(1, 4), day(30, 4), summary)
+        self.assertAlmostEqual(slips[0].basic_pay, 18250.0 - 1200.0, places=2)
+        self.assertAlmostEqual(slips[1].basic_pay, 36500.0 - 2400.0, places=2)
 
     def test_a_contract_that_ended_mid_period_is_eligible_and_paid_to_its_end(self):
         self.contract("Leaver", day(1, 4), day(20, 4), 3000.0)

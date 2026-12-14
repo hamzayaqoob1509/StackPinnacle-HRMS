@@ -76,6 +76,58 @@ class ApiTests(ForecastBase):
         too_big.refresh_from_db()
         self.assertEqual((fits.status, too_big.status), ("approved", "requested"))
 
+    def test_the_api_bulk_approve_skips_rejected_and_cancel_requested(self):
+        # It excluded "reject", which is not a status, and not
+        # "cancel_requested", so it could approve a rejected leave and approve
+        # a cancel-requested one again, deducting its days a second time.
+        avail = self.balance(available=5)
+        rejected = self.leave(
+            TODAY + timedelta(days=1), TODAY + timedelta(days=2), status="rejected"
+        )
+        cancel = self.leave(
+            TODAY + timedelta(days=4),
+            TODAY + timedelta(days=5),
+            status="cancel_requested",
+        )
+        response = self.api.put(
+            BULK, {"leave_request_id": [rejected.pk, cancel.pk]}, format="multipart"
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+        rejected.refresh_from_db()
+        cancel.refresh_from_db()
+        avail.refresh_from_db()
+        self.assertEqual(
+            (rejected.status, cancel.status), ("rejected", "cancel_requested")
+        )
+        self.assertEqual(avail.available_days, 5)
+
+    def test_the_api_bulk_delete_keeps_a_cancel_requested_leave(self):
+        # It is still an approved leave until the cancellation is decided.
+        self.balance(available=5)
+        pending = self.leave(TODAY + timedelta(days=1), TODAY + timedelta(days=1))
+        rejected = self.leave(
+            TODAY + timedelta(days=2), TODAY + timedelta(days=2), status="rejected"
+        )
+        cancel = self.leave(
+            TODAY + timedelta(days=4),
+            TODAY + timedelta(days=4),
+            status="cancel_requested",
+        )
+        response = self.api.delete(
+            BULK,
+            {"leave_request_id": [pending.pk, rejected.pk, cancel.pk]},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(
+            list(
+                LeaveRequest.objects.filter(
+                    pk__in=[pending.pk, rejected.pk, cancel.pk]
+                ).values_list("pk", flat=True)
+            ),
+            [cancel.pk],
+        )
+
     def test_creating_through_the_api_follows_the_forecast(self):
         self.balance(available=0)
         day = (RESET + timedelta(days=2)).isoformat()

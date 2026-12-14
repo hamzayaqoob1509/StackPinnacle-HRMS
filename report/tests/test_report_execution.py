@@ -1305,6 +1305,19 @@ class PdfFontEmbeddingTests(TestCase):
         ):
             self.assertIsInstance(_pdf_link_callback(uri, ""), str)
 
+    def test_link_callback_fetches_nothing_and_stays_in_media(self):
+        from report.export import _pdf_link_callback
+
+        for uri in (
+            "https://example.test/logo.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+            "/etc/passwd",
+            "/media/../../etc/passwd",
+            "/static/../../etc/passwd",
+        ):
+            self.assertEqual(_pdf_link_callback(uri, ""), "", uri)
+
 
 class ExportLabelTranslationTests(TestCase):
     """

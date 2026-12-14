@@ -2,7 +2,6 @@ import ast
 import calendar
 import contextlib
 import io
-import ipaddress
 import json
 import logging
 import os
@@ -11,7 +10,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import pandas as pd
 from django import template
@@ -1853,36 +1852,36 @@ def pdf_link_callback(uri, rel=None):
     Decide what xhtml2pdf may load for an image or stylesheet in a document.
 
     Media and static URLs become files on disk, so no HTTP request is needed.
-    Other http(s) URLs are fetched, except those naming a loopback, private or
-    link-local address: a document is partly user-authored, and the server
-    must not be made to request its own metadata endpoint or internal
-    services. Anything else (file:, relative paths) is dropped.
+    That includes absolute ones ("https://<our host>/media/..."), which some
+    templates build from the request's protocol and host: only the path is
+    read. data: URIs pass through. Nothing else is loaded, and the server
+    never makes an HTTP request: a document is partly user-authored, and a
+    hostname can point at the server's own metadata endpoint or an internal
+    service, whatever its name looks like.
     """
-    for url_prefix, root in (
-        (settings.MEDIA_URL, settings.MEDIA_ROOT),
-        (settings.STATIC_URL, settings.STATIC_ROOT),
-    ):
-        if url_prefix and root and uri.startswith(url_prefix):
-            root = os.path.realpath(str(root))
-            path = os.path.realpath(os.path.join(root, uri[len(url_prefix) :]))
-            if path.startswith(root + os.sep) and os.path.isfile(path):
-                return path
-            return ""
-
     if uri.startswith("data:"):
         return uri
 
     parsed = urlparse(uri)
-    if parsed.scheme in ("http", "https") and parsed.hostname:
-        host = parsed.hostname.lower()
-        if host == "localhost" or host.endswith(".localhost"):
+    if parsed.scheme in ("http", "https"):
+        path = parsed.path
+    elif not parsed.scheme and not parsed.netloc:
+        path = uri.split("?", 1)[0].split("#", 1)[0]
+    else:
+        return ""
+
+    for url_prefix, root in (
+        (settings.MEDIA_URL, settings.MEDIA_ROOT),
+        (settings.STATIC_URL, settings.STATIC_ROOT),
+    ):
+        if url_prefix and root and path.startswith(url_prefix):
+            root = os.path.realpath(str(root))
+            file_path = os.path.realpath(
+                os.path.join(root, unquote(path[len(url_prefix) :]))
+            )
+            if file_path.startswith(root + os.sep) and os.path.isfile(file_path):
+                return file_path
             return ""
-        try:
-            address = ipaddress.ip_address(host)
-        except ValueError:
-            return uri
-        if address.is_global:
-            return uri
     return ""
 
 

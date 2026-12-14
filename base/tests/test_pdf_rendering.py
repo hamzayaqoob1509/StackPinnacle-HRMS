@@ -5,12 +5,7 @@ import tempfile
 
 from django.test import SimpleTestCase, override_settings
 
-from base.methods import (
-    html_to_pdf,
-    pdf_attachment,
-    pdf_link_callback,
-    template_pdf,
-)
+from base.methods import html_to_pdf, pdf_attachment, pdf_link_callback, template_pdf
 
 
 class HtmlToPdfTests(SimpleTestCase):
@@ -87,9 +82,25 @@ class PdfLinkCallbackTests(SimpleTestCase):
     def test_missing_media_file_is_dropped(self):
         self.assertEqual(pdf_link_callback("/media/company/missing.png"), "")
 
-    def test_public_image_url_is_allowed(self):
-        url = "https://cdn.example.com/logo.png"
-        self.assertEqual(pdf_link_callback(url), url)
+    def test_remote_image_url_is_not_fetched(self):
+        # A hostname can resolve to an internal address, so nothing is fetched.
+        for url in (
+            "https://cdn.example.com/logo.png",
+            "http://metadata.internal.example/latest/meta-data/",
+        ):
+            self.assertEqual(pdf_link_callback(url), "", url)
+
+    def test_absolute_media_url_is_read_from_disk(self):
+        # Templates that build "<protocol>://<host>/media/..." still get the file.
+        self.assertEqual(
+            pdf_link_callback("https://hr.example.com/media/company/logo.png?v=2"),
+            os.path.realpath(self.logo),
+        )
+
+    def test_absolute_url_cannot_escape_the_media_folder(self):
+        self.assertEqual(
+            pdf_link_callback("https://hr.example.com/media/../secret.txt"), ""
+        )
 
     def test_data_uri_is_allowed(self):
         uri = "data:image/png;base64,iVBORw0KGgo="

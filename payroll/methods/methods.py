@@ -631,7 +631,11 @@ DAYS_PER_YEAR = 365
 
 # Stored on each payslip's pay_head_data. Version 2 is the standard monthly
 # calculation below; payslips without it were made with the older formulas.
-PAYROLL_CALC_VERSION = 2
+# Version 3 is the same calculation on Horilla 2.5.0, whose attendance summary
+# counts short hours and missing punches differently. A payslip from an older
+# version is never recomputed for a late-leave adjustment: the new summary
+# would report that difference as unpaid days.
+PAYROLL_CALC_VERSION = 3
 
 
 def monthly_daily_rate(wage):
@@ -698,7 +702,13 @@ def custom_leave_unpaid_days(custom_leave_breakdown):
 
 
 def monthly_computation(
-    employee, wage, start_date, end_date, month_summary=None, contract=None
+    employee,
+    wage,
+    start_date,
+    end_date,
+    month_summary=None,
+    contract=None,
+    prorate_slice=False,
 ):
     """
     Standard salary computation for monthly contracts.
@@ -713,6 +723,11 @@ def monthly_computation(
       every day of that month outside the period (a contract that starts
       mid-month), never below 0. A full month with no unpaid days earns
       exactly the salary.
+    - When the period is one contract's share of a month that several
+      contracts split (prorate_slice), each calendar month earns
+      salary x days in the share / days in the month instead, so the shares
+      add up to exactly one salary. The rule above would charge every share
+      for the other shares' days: two shares of February would pay 107.9 %.
     - Loss of pay = unpaid days x daily rate (or the contract's fixed amount
       per leave), plus the unpaid share of partial-pay leave.
     - "Daily Leave Amount From" Gross Pay defers the per-day part to
@@ -726,6 +741,8 @@ def monthly_computation(
         month_summary (dict): attendance summary row, when absent days are
             deducted
         contract (obj): the contract in force; looked up when not given
+        prorate_slice (bool): the dates are one contract's share of a period
+            that several contracts split
     """
     if contract is None:
         contract = (
@@ -764,8 +781,12 @@ def monthly_computation(
     while slice_start <= end_date:
         days_in_month = calendar.monthrange(slice_start.year, slice_start.month)[1]
         slice_end = min(slice_start.replace(day=days_in_month), end_date)
-        outside_period = days_in_month - get_total_days(slice_start, slice_end)
-        earned += max(0.0, float(wage or 0) - outside_period * daily_rate)
+        days_in_slice = get_total_days(slice_start, slice_end)
+        if prorate_slice:
+            earned += float(wage or 0) * days_in_slice / days_in_month
+        else:
+            outside_period = days_in_month - days_in_slice
+            earned += max(0.0, float(wage or 0) - outside_period * daily_rate)
         slice_start = slice_end + timedelta(days=1)
 
     lop_day_rate = (
@@ -864,10 +885,10 @@ def compute_salary_on_period(
         employee (obj): Employee instance
         start_date (obj): start date of the period
         end_date (obj): end date of the period
-        prorate_slice (bool): the dates are one contract's share of a longer
-            period. The standard monthly calculation already pays a monthly
-            wage only for the calendar days in the period, so it needs nothing
-            more for this.
+        prorate_slice (bool): the dates are one contract's share of a period
+            that several contracts split. The monthly calculation then pays
+            each share its fraction of the month, so the shares add up to one
+            salary.
         month_summary (dict): per-employee attendance summary row from
             build_monthly_summary(). When not supplied, day counts fall
             back to the classic months_between_range/get_working_days/
@@ -995,6 +1016,7 @@ def compute_salary_on_period(
             end_date,
             month_summary=month_summary,
             contract=contract,
+            prorate_slice=prorate_slice,
         )
         for key in (
             "present",
@@ -1030,9 +1052,12 @@ def get_previous_period_leave_adjustment(employee, current_start_date):
         return None
 
     pay_head_data = prev_payslip.pay_head_data
-    if "attendance_summary_used" not in pay_head_data:
-        # Generated before the v2 upgrade. v1 computed salary differently, so
-        # recomputing it here would report that difference as unpaid leave.
+    if (
+        "attendance_summary_used" not in pay_head_data
+        or (pay_head_data.get("calc_version") or 0) < PAYROLL_CALC_VERSION
+    ):
+        # Made by an older calculation or attendance summary. Recomputing it
+        # with today's would report the difference as unpaid leave.
         return None
 
     # Recompute the way the stored payslip was computed: bulk generation uses
@@ -1051,6 +1076,16 @@ def get_previous_period_leave_adjustment(employee, current_start_date):
         month_summary = next(
             (row for row in rows if row["employee"].pk == employee.pk), None
         )
+        if month_summary and month_summary.get("unresolved_conflicts", 0):
+            # The recalculation would count every day of the period as unpaid
+            # until the conflicts are resolved, and charge a whole month.
+            logger.warning(
+                "Leave adjustment for %s skipped: %s has unresolved attendance "
+                "conflicts.",
+                employee,
+                prev_payslip.start_date.strftime("%b %Y"),
+            )
+            return None
 
     # Compare unpaid days, not amounts: a change in the salary formula
     # between the two runs must never show up as a deduction.
@@ -1116,20 +1151,52 @@ def apply_previous_period_leave_adjustment(employee, start_date, payslip):
     """
     Adds the previous period's leave adjustment, if any, to a payslip dict
     returned by payroll_calculation(), as a post-tax deduction.
+
+    Net pay never goes below 0: payroll_calculation has already floored it, so
+    the adjustment takes at most what is left, and the rest is recorded as
+    uncovered_deduction, the way payroll_calculation records its own
+    shortfall.
     """
     adjustment = get_previous_period_leave_adjustment(employee, start_date)
     if not adjustment:
         return
     pay_data = json.loads(payslip["json_data"])
+    amount = adjustment["amount"]
+    net_pay = float(pay_data.get("net_pay", 0) or 0)
+    taken = round(min(amount, max(net_pay, 0.0)), 2)
+    uncovered = round(amount - taken, 2)
+
     pay_data["post_tax_deductions"].append(adjustment)
-    pay_data["total_deductions"] = (
-        pay_data.get("total_deductions", 0) or 0
-    ) + adjustment["amount"]
-    pay_data["net_pay"] = (pay_data.get("net_pay", 0) or 0) - adjustment["amount"]
+    pay_data["total_deductions"] = (pay_data.get("total_deductions", 0) or 0) + taken
+    pay_data["deduction_before_cap"] = round(
+        float(
+            pay_data.get("deduction_before_cap", pay_data["total_deductions"] - taken)
+            or 0
+        )
+        + amount,
+        2,
+    )
+    pay_data["uncovered_deduction"] = round(
+        float(pay_data.get("uncovered_deduction", 0) or 0) + uncovered, 2
+    )
+    pay_data["net_pay"] = round(net_pay - taken, 2)
+    if uncovered:
+        logger.warning(
+            "Leave adjustment for %s came to %s against net pay %s; %s not taken.",
+            employee,
+            amount,
+            net_pay,
+            uncovered,
+        )
     payslip["json_data"] = json.dumps(pay_data)
-    payslip["post_tax_deductions"] = pay_data["post_tax_deductions"]
-    payslip["total_deductions"] = pay_data["total_deductions"]
-    payslip["net_pay"] = pay_data["net_pay"]
+    for key in (
+        "post_tax_deductions",
+        "total_deductions",
+        "deduction_before_cap",
+        "uncovered_deduction",
+        "net_pay",
+    ):
+        payslip[key] = pay_data[key]
 
 
 def paginator_qry(qryset, page_number):

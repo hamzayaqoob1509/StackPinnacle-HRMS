@@ -10,7 +10,12 @@ from datetime import date, timedelta
 from dateutil.relativedelta import relativedelta
 
 from horilla.scheduling import register_job
-from payroll.methods.methods import attendance_summaries, payslip_fields, save_payslip
+from payroll.methods.methods import (
+    apply_previous_period_leave_adjustment,
+    attendance_summaries,
+    payslip_fields,
+    save_payslip,
+)
 from payroll.methods.payroll_run import payroll_calculation
 from payroll.methods.tax_calc import TaxComputationError
 
@@ -73,9 +78,8 @@ def generate_payslips(employees, period_start, period_end):
     for employee in candidates:
         # One payslip per contract in force, each for its own days. A contract that began or ended
         # mid-period shortens only its own slice.
-        for contract, start_date, end_date in contracts_in_period(
-            employee, period_start, period_end
-        ):
+        slices = contracts_in_period(employee, period_start, period_end)
+        for index, (contract, start_date, end_date) in enumerate(slices):
             if Payslip.objects.filter(
                 employee_id=employee, start_date__lte=end_date, end_date__gte=start_date
             ).exists():
@@ -88,7 +92,13 @@ def generate_payslips(employees, period_start, period_end):
             try:
                 with use_contract(contract):
                     payslip_data = payroll_calculation(
-                        employee, start_date, end_date, month_summary=month_summary
+                        employee,
+                        start_date,
+                        end_date,
+                        month_summary=month_summary,
+                        # Several contracts split the period: each pays its
+                        # share of the month, as in Run payroll.
+                        prorate_slice=len(slices) > 1,
                     )
             except TaxComputationError as exc:
                 # Unattended job: skip the employee whose filing status is broken
@@ -96,6 +106,12 @@ def generate_payslips(employees, period_start, period_end):
                 # everyone else. The next scheduled run picks them up once fixed.
                 logger.error("Scheduled payslip skipped: %s", exc)
                 continue
+            if index == 0:
+                # Unpaid leave of the period before that was approved after its
+                # payslip was made, charged once, as Run payroll does.
+                apply_previous_period_leave_adjustment(
+                    employee, start_date, payslip_data
+                )
             payslip_data["payslip"] = None
             payslip_data["instance"] = save_payslip(
                 **payslip_fields(payslip_data, employee, status="draft")

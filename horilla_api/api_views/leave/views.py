@@ -1197,16 +1197,28 @@ class LeaveAllocationRequestRejectAPIView(APIView):
 class LeaveRequestBulkApproveDeleteAPIview(APIView):
     permission_classes = [IsAuthenticated]
 
-    def get_leave_requests(self, request):
+    def get_leave_requests(self, request, approving=True):
         try:
             leave_request_ids = request.data.getlist("leave_request_id")
         except Exception as e:
             raise serializers.ValidationError(
                 {"leave_request_id": [_("This field is required")]}
             )
-        leave_requests = LeaveRequest.objects.filter(id__in=leave_request_ids).exclude(
-            status__in=["reject", "cancelled", "approved"]
-        )
+        leave_requests = LeaveRequest.objects.filter(id__in=leave_request_ids)
+        if approving:
+            # Only requests still waiting for a decision. This excluded
+            # "reject", which is not a status ("rejected" is), so a rejected
+            # request could be approved, and a "cancel_requested" one approved
+            # again and its days deducted a second time.
+            leave_requests = leave_requests.filter(status="requested")
+        else:
+            # Deleting keeps the rule it has always had in effect: anything
+            # but an approved or cancelled request. "cancel_requested" is
+            # still an approved leave (its days are deducted) until the
+            # cancellation is decided.
+            leave_requests = leave_requests.exclude(
+                status__in=["cancelled", "approved", "cancel_requested"]
+            )
         if leave_requests:
             return leave_requests
         raise serializers.ValidationError(_("Nothing to approve"))
@@ -1296,7 +1308,7 @@ class LeaveRequestBulkApproveDeleteAPIview(APIView):
     @manager_permission_required("leave.delete_leaverequest")
     def delete(self, request):
         leave_requests = self.scoped_to_caller(
-            request, self.get_leave_requests(request), approving=False
+            request, self.get_leave_requests(request, approving=False), approving=False
         )
         leave_requests.delete()
         return Response(status=200)

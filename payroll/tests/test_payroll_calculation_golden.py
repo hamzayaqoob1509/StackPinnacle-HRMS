@@ -50,13 +50,6 @@ from payroll.tests.factories_payroll import (
     make_deduction,
     make_filing_status,
 )
-from unittest import skip as _skip
-
-COMPANY_FORMULA = (
-    "Asserts Horilla's working-day salary formula; this HRMS pays monthly salaries "
-    "by the company rule (salary x 12 / 365, weekends and holidays paid, absent days "
-    "deducted when the setting is on). See docs/payroll-standard-monthly-calculation.md."
-)
 
 GOLDEN_PATH = Path(__file__).parent / "golden" / "payroll_calculation.json"
 WRITE_MODE = bool(os.environ.get("HORILLA_GOLDEN_WRITE"))
@@ -156,13 +149,11 @@ class PayrollCalculationGoldenTests(TestCase):
 
     # -- scenarios --------------------------------------------------------
 
-    @_skip(COMPANY_FORMULA)
     def test_bare_contract(self):
         """No components at all — the floor case."""
         make_active_contract(self.employee)
         self._assert_golden("bare_contract")
 
-    @_skip(COMPANY_FORMULA)
     def test_fixed_allowances_taxable_and_not(self):
         """Ordering here is what the sequence backfill must preserve."""
         make_active_contract(self.employee)
@@ -170,7 +161,6 @@ class PayrollCalculationGoldenTests(TestCase):
         make_allowance(self.employee, "Untaxed Fixed", amount=750.0, is_taxable=False)
         self._assert_golden("fixed_allowances_taxable_and_not")
 
-    @_skip(COMPANY_FORMULA)
     def test_percentage_of_basic_allowance(self):
         """The only percentage base an Allowance can currently use."""
         make_active_contract(self.employee)
@@ -183,7 +173,6 @@ class PayrollCalculationGoldenTests(TestCase):
         )
         self._assert_golden("percentage_of_basic_allowance")
 
-    @_skip(COMPANY_FORMULA)
     def test_percentage_of_basic_with_max_limit(self):
         make_active_contract(self.employee)
         make_allowance(
@@ -197,7 +186,6 @@ class PayrollCalculationGoldenTests(TestCase):
         )
         self._assert_golden("percentage_of_basic_with_max_limit")
 
-    @_skip(COMPANY_FORMULA)
     def test_pretax_deduction_percentage_of_gross(self):
         make_active_contract(self.employee)
         make_allowance(self.employee, "Fixed Allowance", amount=2000.0)
@@ -211,13 +199,11 @@ class PayrollCalculationGoldenTests(TestCase):
         )
         self._assert_golden("pretax_deduction_percentage_of_gross")
 
-    @_skip(COMPANY_FORMULA)
     def test_post_tax_deduction_fixed(self):
         make_active_contract(self.employee)
         make_deduction(self.employee, "Canteen", amount=300.0)
         self._assert_golden("post_tax_deduction_fixed")
 
-    @_skip(COMPANY_FORMULA)
     def test_post_tax_net_pay_deduction_ordering(self):
         """
         The zip() misattribution case.
@@ -241,7 +227,6 @@ class PayrollCalculationGoldenTests(TestCase):
         make_deduction(self.employee, "C Fixed Post Tax", amount=600.0)
         self._assert_golden("post_tax_net_pay_deduction_ordering")
 
-    @_skip(COMPANY_FORMULA)
     def test_tax_deduction_flagged(self):
         """
         Regression guard: a *fixed* tax deduction used to crash the whole run.
@@ -262,7 +247,6 @@ class PayrollCalculationGoldenTests(TestCase):
         )
         self._assert_golden("tax_deduction_flagged")
 
-    @_skip(COMPANY_FORMULA)
     def test_federal_tax_brackets(self):
         """Progressive bands, annualized then pro-rated back to the period."""
         status = make_filing_status(
@@ -273,13 +257,11 @@ class PayrollCalculationGoldenTests(TestCase):
         make_allowance(self.employee, "Fixed Allowance", amount=2000.0)
         self._assert_golden("federal_tax_brackets")
 
-    @_skip(COMPANY_FORMULA)
     def test_no_filing_status_yields_zero_tax(self):
         """Today's silent zero — baselined so the A1 fix is a visible diff."""
         make_active_contract(self.employee, filing_status=None)
         self._assert_golden("no_filing_status_yields_zero_tax")
 
-    @_skip(COMPANY_FORMULA)
     def test_update_compensation_on_basic(self):
         make_active_contract(self.employee)
         make_deduction(
@@ -290,7 +272,6 @@ class PayrollCalculationGoldenTests(TestCase):
         )
         self._assert_golden("update_compensation_on_basic")
 
-    @_skip(COMPANY_FORMULA)
     def test_update_compensation_on_gross(self):
         make_active_contract(self.employee)
         make_allowance(self.employee, "Fixed Allowance", amount=2000.0)
@@ -302,7 +283,6 @@ class PayrollCalculationGoldenTests(TestCase):
         )
         self._assert_golden("update_compensation_on_gross")
 
-    @_skip(COMPANY_FORMULA)
     def test_update_compensation_on_net(self):
         make_active_contract(self.employee)
         make_deduction(
@@ -310,19 +290,16 @@ class PayrollCalculationGoldenTests(TestCase):
         )
         self._assert_golden("update_compensation_on_net")
 
-    @_skip(COMPANY_FORMULA)
     def test_lop_held_back_from_gross(self):
         """``deduct_leave_from_basic_pay=False`` — LOP as one lump off gross."""
         make_active_contract(self.employee, deduct_leave_from_basic_pay=False)
         make_allowance(self.employee, "Fixed Allowance", amount=2000.0)
         self._assert_golden("lop_held_back_from_gross")
 
-    @_skip(COMPANY_FORMULA)
     def test_daily_wage_type(self):
         make_active_contract(self.employee, wage_type="daily", wage=800.0)
         self._assert_golden("daily_wage_type")
 
-    @_skip(COMPANY_FORMULA)
     def test_one_time_allowance_inside_period(self):
         make_active_contract(self.employee)
         make_allowance(
@@ -330,7 +307,6 @@ class PayrollCalculationGoldenTests(TestCase):
         )
         self._assert_golden("one_time_allowance_inside_period")
 
-    @_skip(COMPANY_FORMULA)
     def test_one_time_allowance_outside_period(self):
         make_active_contract(self.employee)
         make_allowance(
@@ -338,7 +314,6 @@ class PayrollCalculationGoldenTests(TestCase):
         )
         self._assert_golden("one_time_allowance_outside_period")
 
-    @_skip(COMPANY_FORMULA)
     def test_non_taxable_allowance_excluded_from_taxable_gross(self):
         status = make_filing_status("Golden Flat", brackets=[(0, 1200000, 15.0)])
         make_active_contract(self.employee, filing_status=status)
