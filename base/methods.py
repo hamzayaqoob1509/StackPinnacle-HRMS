@@ -1828,6 +1828,12 @@ def check_chart_permission(request, charts):
         if not apps.is_installed(config["app"]):
             return False
 
+        if chart_name == "leave_allocation_approve":
+            from leave.methods import leave_allocation_enabled
+
+            if not leave_allocation_enabled(request):
+                return False
+
         # check permission
         perm = config.get("perm")
         if perm and request.user.has_perm(perm):

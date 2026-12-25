@@ -7,7 +7,11 @@ from base.models import CompanyLeaves, Holidays
 from employee.models import Employee
 from horilla import horilla_middlewares
 from leave import forecast
-from leave.methods import calculate_requested_days
+from leave.methods import (
+    LEAVE_ALLOCATION_DISABLED,
+    calculate_requested_days,
+    leave_allocation_enabled_for_employee,
+)
 from leave.models import *
 
 
@@ -271,6 +275,11 @@ class LeaveTypeAllGetSerializer(serializers.ModelSerializer):
 class LeaveAllocationRequestCreateSerializer(serializers.ModelSerializer):
     requested_days = serializers.FloatField(required=True)
 
+    def validate_employee_id(self, value):
+        if value and not leave_allocation_enabled_for_employee(value):
+            raise serializers.ValidationError(LEAVE_ALLOCATION_DISABLED)
+        return value
+
     class Meta:
         model = LeaveAllocationRequest
         fields = [
@@ -448,6 +457,11 @@ class LeaveRequestGetSerilaizer(serializers.ModelSerializer):
 
 
 class LeaveAllocationRequestSerilaizer(serializers.ModelSerializer):
+    def validate_employee_id(self, value):
+        if value and not leave_allocation_enabled_for_employee(value):
+            raise serializers.ValidationError(LEAVE_ALLOCATION_DISABLED)
+        return value
+
     class Meta:
         model = LeaveAllocationRequest
         exclude = [

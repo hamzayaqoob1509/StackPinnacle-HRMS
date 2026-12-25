@@ -555,6 +555,7 @@ NO_PERMISSION_MODALS = [
     "leaverequestconditionapproval",
     "historicalcompensatoryleaverequest",
     "employeepastleaverestrict",
+    "leaveallocationsetting",
     "overrideleaverequests",
     "historicalrotatingworktypeassign",
     "employeeshiftday",

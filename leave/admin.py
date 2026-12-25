@@ -12,6 +12,7 @@ from leave.forms import LeaveTypeAdminForm
 from .models import (
     AvailableLeave,
     LeaveAllocationRequest,
+    LeaveAllocationSetting,
     LeaveallocationrequestComment,
     LeaveGeneralSetting,
     LeaveRequest,
@@ -37,6 +38,7 @@ admin.site.register(LeaverequestComment)
 admin.site.register(LeaveallocationrequestComment)
 admin.site.register(RestrictLeave)
 admin.site.register(LeaveGeneralSetting)
+admin.site.register(LeaveAllocationSetting)
 
 
 @admin.register(ProRataLeaveAllocation)

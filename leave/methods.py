@@ -4,8 +4,11 @@ import pandas as pd
 from django.apps import apps
 from django.db.models import Q
 from django.utils import timezone
+from django.utils.translation import gettext_lazy as _
 
+from base.models import Company
 from employee.models import Employee
+from horilla.horilla_middlewares import get_selected_company
 from horilla.methods import get_horilla_model_class
 
 
@@ -17,6 +20,51 @@ def exclude_disabled_compensatory_leave(queryset):
     if setting and setting.compensatory_leave:
         return queryset
     return queryset.exclude(is_compensatory_leave=True)
+
+
+LEAVE_ALLOCATION_DISABLED = _("Leave allocation is turned off for this company.")
+
+
+def _leave_allocation_switches():
+    """{company id: enabled}; the key None is the default for the others."""
+    # _base_manager: the selected company must not hide another company's row.
+    setting = apps.get_model("leave", "LeaveAllocationSetting")
+    return dict(
+        setting._base_manager.order_by("id").values_list("company_id", "enabled")
+    )
+
+
+def leave_allocation_enabled_for(company_id):
+    """
+    Whether leave allocation requests are enabled for one company (None: an
+    employee without a company).
+    """
+    switches = _leave_allocation_switches()
+    return switches.get(company_id, switches.get(None, True))
+
+
+def leave_allocation_enabled_for_employee(employee):
+    """Whether leave allocation requests are enabled for the employee's company."""
+    work_info = getattr(employee, "employee_work_info", None)
+    return leave_allocation_enabled_for(getattr(work_info, "company_id_id", None))
+
+
+def leave_allocation_enabled(request):
+    """
+    Whether the leave allocation pages are available under the selected company.
+    With "all companies" selected they are while any of those companies uses them.
+    """
+    selected = get_selected_company()
+    if selected and selected != "all":
+        return leave_allocation_enabled_for(int(selected))
+    switches = _leave_allocation_switches()
+    default = switches.get(None, True)
+    company_ids = getattr(request, "all_my_company_ids", None)
+    if company_ids is None:
+        company_ids = Company._base_manager.values_list("id", flat=True)
+    if not company_ids:
+        return default
+    return any(switches.get(pk, default) for pk in company_ids)
 
 
 def calculate_requested_days(

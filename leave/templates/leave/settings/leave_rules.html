@@ -56,6 +56,51 @@
 </div>
 {% endif %}
 
+{% if perms.leave.add_leavegeneralsetting %}
+<div class="border border-[#ebebeb] rounded-md overflow-hidden mb-5">
+    <h5 class="text-sm font-semibold bg-[#f3f3f3] px-4 py-3 text-[#333] flex items-center justify-between">
+        {% trans "Leave Allocation" %}
+    </h5>
+    <div class="p-4">
+        <div class="grid grid-cols-12 gap-4 myform">
+            <div class="col-span-12 lg:col-span-6">
+                <div class="flex items-center justify-between mb-4">
+                    <div>
+                        <h3 class="text-sm font-medium">
+                            {% trans "Leave Allocation Requests" %}
+                        </h3>
+                        <p class="text-xs text-gray-500 mt-1">
+                            {% trans "Turning this off hides leave allocation requests and stops new ones. Existing requests and leave balances are kept." %}
+                        </p>
+                        <p class="text-xs text-gray-500 mt-1">
+                            {% if allocation_for_all %}
+                                {% trans "Applies to every company that has not set its own choice. Select a company at the top to change only that one." %}
+                            {% else %}
+                                {% trans "Applies to" %} {{ request.session.selected_company_instance.company }}.
+                            {% endif %}
+                        </p>
+                    </div>
+                    <label class="toggle-label">
+                        <input
+                            type="checkbox"
+                            name="leave_allocation"
+                            class="toggle-input"
+                            id="leave_allocation"
+                            hx-post="{% url 'enable-leave-allocation' %}"
+                            hx-target="#objectDetailsModalW25Target"
+                            hx-trigger="change"
+                            hx-on-htmx-after-request="window.location.reload()"
+                            {% if enabled_allocation %} checked {% endif %}
+                        />
+                        <div class="toggle-switch"></div>
+                    </label>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+
 {% if perms.leave.add_restrictleave %}
 <div class="border border-[#ebebeb] rounded-md overflow-hidden mb-5">
     <h5 class="text-sm font-semibold bg-[#f3f3f3] px-4 py-3 text-[#333] flex items-center justify-between">

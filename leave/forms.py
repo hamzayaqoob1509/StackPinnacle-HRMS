@@ -32,7 +32,12 @@ from horilla_views.generic.cbv.views import HorillaFormView
 from horilla_widgets.forms import HorillaForm, HorillaModelForm
 from horilla_widgets.widgets.horilla_multi_select_field import HorillaMultiSelectField
 from horilla_widgets.widgets.select_widgets import HorillaMultiSelectWidget
-from leave.methods import exclude_disabled_compensatory_leave, get_leave_day_attendance
+from leave.methods import (
+    LEAVE_ALLOCATION_DISABLED,
+    exclude_disabled_compensatory_leave,
+    get_leave_day_attendance,
+    leave_allocation_enabled_for_employee,
+)
 from leave.models import (
     AvailableLeave,
     LeaveAllocationRequest,
@@ -921,6 +926,13 @@ class LeaveAllocationRequestForm(BaseModelForm):
         super().__init__(*args, **kwargs)
         _exclude_compensatory_leave_types(self)
 
+    def clean_employee_id(self):
+        """The employee's company must use leave allocation."""
+        employee = self.cleaned_data["employee_id"]
+        if employee and not leave_allocation_enabled_for_employee(employee):
+            raise ValidationError(LEAVE_ALLOCATION_DISABLED)
+        return employee
+
     def as_p(self, *args, **kwargs):
         """
         Render the form fields as HTML table rows with Bootstrap styling.
@@ -991,6 +1003,13 @@ class LeaveAllocationBulkForm(BaseModelForm):
         self.errors.pop("employee_id", None)
         if not employee_ids:
             raise ValidationError({"employee_id": _("Employee not chosen")})
+        if not all(
+            leave_allocation_enabled_for_employee(employee)
+            for employee in Employee.objects.filter(
+                id__in=employee_ids
+            ).select_related("employee_work_info")
+        ):
+            raise ValidationError({"employee_id": LEAVE_ALLOCATION_DISABLED})
         return cleaned_data
 
     def _post_clean(self):
