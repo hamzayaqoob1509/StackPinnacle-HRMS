@@ -37,6 +37,7 @@ from attendance.models import (
     AttendanceLateComeEarlyOut,
     GraceTime,
 )
+from attendance.templatetags.attendancefilters import is_clocked_in
 from attendance.views.views import attendance_validate
 from base.context_processors import (
     enable_late_come_early_out_tracking,
@@ -288,12 +289,11 @@ def clock_in(request):
         if employee and work_info is not None:
             if (
                 not request.__dict__.get("datetime")
-                and AttendanceActivity.objects.filter(
-                    employee_id=employee, clock_out__isnull=True
-                ).exists()
+                and is_clocked_in(request.user)
             ):
                 # a second click while the first was still being checked: the punch is already open, so
-                # nothing more is recorded and the button is drawn as it now is
+                # nothing more is recorded and the button is drawn as it now is. The same test as the
+                # button's own, so an old check in that was never checked out does not block a new one
                 employee.refresh_from_db()
                 return render(
                     request, "attendance/components/in_out_component.html", {"run": 1}
