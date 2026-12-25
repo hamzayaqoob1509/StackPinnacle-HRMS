@@ -7,6 +7,7 @@ from django.shortcuts import redirect
 from django.utils.translation import gettext_lazy as _
 
 from horilla.methods import handle_no_permission
+from leave.methods import LEAVE_ALLOCATION_DISABLED, leave_allocation_enabled
 from leave.models import LeaveGeneralSetting
 
 from .models import LeaveAllocationRequest
@@ -117,5 +118,23 @@ def is_compensatory_leave_enabled(func=None, *args, **kwargs):
         return handle_no_permission(
             request, message=_("Sorry,Compensatory leave is not enabled.")
         )
+
+    return function
+
+
+@decorator_with_arguments
+def is_leave_allocation_enabled(func=None, *args, **kwargs):
+    def function(request, *args, **kwargs):
+        """
+        This function check whether the leave allocation feature is enabled
+        """
+        if leave_allocation_enabled(request):
+            return func(request, *args, **kwargs)
+        if request.headers.get("HX-Request"):
+            return handle_no_permission(request, message=LEAVE_ALLOCATION_DISABLED)
+        # Not back to the referer: after switching company on the allocation
+        # page that is this same page, which would redirect forever.
+        messages.info(request, LEAVE_ALLOCATION_DISABLED)
+        return redirect("user-request-view")
 
     return function

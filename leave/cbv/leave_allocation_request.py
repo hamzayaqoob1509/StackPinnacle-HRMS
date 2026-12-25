@@ -27,6 +27,7 @@ from horilla_views.generic.cbv.views import (
     TemplateView,
 )
 from leave.cbv.leave_tab import IndividualLeaveTab
+from leave.decorators import is_leave_allocation_enabled
 from leave.filters import LeaveAllocationRequestFilter
 from leave.forms import LeaveAllocationBulkForm, LeaveAllocationRequestForm
 from leave.models import LeaveAllocationRequest
@@ -34,6 +35,7 @@ from notifications.signals import notify
 
 
 @method_decorator(login_required, name="dispatch")
+@method_decorator(is_leave_allocation_enabled(), name="dispatch")
 class LeaveAllocationRequestView(TemplateView):
     """
     for leave allocation  request page view
@@ -43,6 +45,7 @@ class LeaveAllocationRequestView(TemplateView):
 
 
 @method_decorator(login_required, name="dispatch")
+@method_decorator(is_leave_allocation_enabled(), name="dispatch")
 class LeaveAllocationRequestList(HorillaListView):
     """
     List view of the page
@@ -157,6 +160,7 @@ def _leave_allocation_tab_badge_count(request, view_cls):
 
 
 @method_decorator(login_required, name="dispatch")
+@method_decorator(is_leave_allocation_enabled(), name="dispatch")
 class LeaveAllocationRequestTab(HorillaTabView):
     """
     Tab View
@@ -265,6 +269,7 @@ class LeaveAllocationRequests(LeaveAllocationRequestList):
                 """
 
 
+@method_decorator(is_leave_allocation_enabled(), name="dispatch")
 class _LeaveAllocationTabNavBase(HorillaNavView):
     """
     Shared Search/Filter/Create/Actions wiring for each Leave Allocation
@@ -371,12 +376,16 @@ class LeaveAllocationRequestsNav(_LeaveAllocationTabNavBase):
             ]
 
 
+@method_decorator(login_required, name="dispatch")
+@method_decorator(is_leave_allocation_enabled(), name="dispatch")
 class MyLeaveAllocationTabShell(HorillaTabContentShell):
     nav_url_name = "my-leave-allocation-nav"
     container_id = "myLeaveAllocationListContainer"
     tabs_root_id = "leave-allocation"
 
 
+@method_decorator(login_required, name="dispatch")
+@method_decorator(is_leave_allocation_enabled(), name="dispatch")
 class LeaveAllocationRequestsTabShell(HorillaTabContentShell):
     nav_url_name = "leave-allocation-requests-nav"
     container_id = "allLeaveAllocationListContainer"
@@ -384,6 +393,7 @@ class LeaveAllocationRequestsTabShell(HorillaTabContentShell):
 
 
 @method_decorator(login_required, name="dispatch")
+@method_decorator(is_leave_allocation_enabled(), name="dispatch")
 class LeaveAllocationRequestDetailView(HorillaDetailedView):
     """
     detail view of page
@@ -428,6 +438,7 @@ class LeaveAllocationsRequestsTabDetailView(LeaveAllocationRequestDetailView):
 
 
 @method_decorator(login_required, name="dispatch")
+@method_decorator(is_leave_allocation_enabled(), name="dispatch")
 class LeaveAllocationRequestFormView(EmployeeScopeMixin, HorillaFormView):
     """
     Form View
@@ -506,6 +517,7 @@ class LeaveAllocationRequestFormView(EmployeeScopeMixin, HorillaFormView):
 
 
 @method_decorator(login_required, name="dispatch")
+@method_decorator(is_leave_allocation_enabled(), name="dispatch")
 class LeaveAllocationBulkFormView(EmployeeScopeMixin, HorillaFormView):
     """
     Form view to bulk allocate (and optionally approve) leave for multiple

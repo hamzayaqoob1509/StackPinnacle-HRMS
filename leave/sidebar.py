@@ -8,6 +8,7 @@ from django.utils.translation import gettext_lazy as _
 
 from base.templatetags.basefilters import is_leave_approval_manager, is_reportingmanager
 from horilla.menu import settings_menu
+from leave.methods import leave_allocation_enabled
 from leave.templatetags.leavefilters import is_compensatory
 
 MENU = _("Leave")
@@ -53,6 +54,7 @@ SUBMENUS = [
     {
         "menu": _("Leave Allocation Request"),
         "redirect": reverse_lazy("leave-allocation-request-view"),
+        "accessibility": "leave.sidebar.leave_allocation_accessibility",
         # These are sibling URLs (not sub-paths of
         # leave-allocation-request-view/), so they need explicit prefixes for
         # the sidebar's path-based active-link highlighting to match them.
@@ -109,6 +111,10 @@ def leave_request_accessibility(request, submenu, user_perms, *args, **kwargs):
         or is_leave_approval_manager(request.user)
         or is_reportingmanager(request.user)
     )
+
+
+def leave_allocation_accessibility(request, submenu, user_perms, *args, **kwargs):
+    return leave_allocation_enabled(request)
 
 
 def assign_accessibility(request, submenu, user_perm, *args, **kwargs):
@@ -168,6 +174,12 @@ class LeaveSettings:
                 {
                     "text": _("Compensatory Leave"),
                     "description": _("Enable compensatory leave requests"),
+                },
+                {
+                    "text": _("Leave Allocation Requests"),
+                    "description": _(
+                        "Turn leave allocation requests on or off for a company"
+                    ),
                 },
                 {
                     "text": _("Restrict Past Date Leave"),

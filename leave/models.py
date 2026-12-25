@@ -3223,6 +3223,20 @@ class EmployeePastLeaveRestrict(HorillaModel):
     objects = HorillaCompanyManager(related_company_field="company_id")
 
 
+class LeaveAllocationSetting(HorillaModel):
+    """
+    Whether leave allocation requests are in use. The row without a company is
+    the default for every company that has no row of its own; no row at all
+    means enabled. Read it through leave.methods.leave_allocation_enabled_for.
+    """
+
+    enabled = models.BooleanField(default=True)
+    company_id = models.ForeignKey(
+        Company, null=True, blank=True, on_delete=models.CASCADE
+    )
+    objects = HorillaCompanyManager(related_company_field="company_id")
+
+
 class ProRataLeaveAllocation(models.Model):
     """
     Ledger of pro-rated leave grants made when an employee is confirmed

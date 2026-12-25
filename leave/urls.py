@@ -618,6 +618,11 @@ urlpatterns = [
         name="enable-compensatory-leave",
     ),
     path(
+        "enable-leave-allocation/",
+        views.enable_leave_allocation,
+        name="enable-leave-allocation",
+    ),
+    path(
         "employee-past-leave-restriction/",
         views.employee_past_leave_restriction,
         name="employee-past-leave-restriction",

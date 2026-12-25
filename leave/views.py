@@ -82,6 +82,8 @@ from leave.methods import (
     reset_available_leave,
     reset_balance_now,
     run_missed_resets,
+    leave_allocation_enabled_for,
+    leave_allocation_enabled_for_employee,
 )
 from leave.models import *
 from leave.services import (
@@ -4335,6 +4337,7 @@ def leave_allocation_request_view(request):
 
 
 @login_required
+@is_leave_allocation_enabled()
 @hx_request_required
 def leave_allocation_request_single_view(request, req_id):
     """
@@ -4566,12 +4569,15 @@ def leave_allocation_request_update(request, req_id):
 def _approve_leave_allocation(request, leave_allocation_request):
     """
     Approve one leave allocation request: add the days to the employee's
-    balance and notify them. Returns False unless it is still "requested".
+    balance and notify them. Returns False unless it is still "requested" and
+    the employee's company uses leave allocation.
     Shared by the single and the bulk approve views.
     """
     if leave_allocation_request.status != "requested":
         return False
     employee = leave_allocation_request.employee_id
+    if not leave_allocation_enabled_for_employee(employee):
+        return False
     if (
         employee.available_leave.all()
         .filter(leave_type_id=leave_allocation_request.leave_type_id)
@@ -4639,6 +4645,7 @@ def _reject_leave_allocation(request, leave_allocation_request, reason):
 
 
 @login_required
+@is_leave_allocation_enabled()
 @leave_allocation_reject_permission()
 def leave_allocation_request_approve(request, req_id):
     """
@@ -4660,6 +4667,7 @@ def leave_allocation_request_approve(request, req_id):
 
 
 @login_required
+@is_leave_allocation_enabled()
 @hx_request_required
 @leave_allocation_reject_permission()
 def leave_allocation_request_reject(request, req_id):
@@ -4701,6 +4709,7 @@ def leave_allocation_request_reject(request, req_id):
 
 
 @login_required
+@is_leave_allocation_enabled()
 @hx_request_required
 @leave_allocation_delete_permission()
 def leave_allocation_request_delete(request, req_id):
@@ -4778,6 +4787,7 @@ def _can_delete_leave_allocation(request, leave_allocation_request):
 
 
 @login_required
+@is_leave_allocation_enabled()
 @require_http_methods(["POST"])
 def leave_allocation_bulk_approve(request):
     """
@@ -4795,6 +4805,7 @@ def leave_allocation_bulk_approve(request):
 
 
 @login_required
+@is_leave_allocation_enabled()
 @require_http_methods(["POST"])
 def leave_allocation_bulk_reject(request):
     """
@@ -4819,6 +4830,7 @@ def leave_allocation_bulk_reject(request):
 
 
 @login_required
+@is_leave_allocation_enabled()
 @require_http_methods(["POST"])
 def leave_allocation_bulk_delete(request):
     """
@@ -5570,6 +5582,7 @@ def view_leaverequest_comment(request, leave_id):
 
 
 @login_required
+@is_leave_allocation_enabled()
 @hx_request_required
 def create_allocationrequest_comment(request, leave_id):
     """
@@ -5696,6 +5709,7 @@ def create_allocationrequest_comment(request, leave_id):
 
 
 @login_required
+@is_leave_allocation_enabled()
 @hx_request_required
 def view_allocationrequest_comment(request, leave_id):
     """
@@ -5747,6 +5761,7 @@ def view_allocationrequest_comment(request, leave_id):
 
 
 @login_required
+@is_leave_allocation_enabled()
 @hx_request_required
 def delete_allocationrequest_comment(request, comment_id):
     """
@@ -5771,6 +5786,7 @@ def delete_allocationrequest_comment(request, comment_id):
 
 
 @login_required
+@is_leave_allocation_enabled()
 def delete_allocation_comment_file(request):
     """
     Used to delete attachment
@@ -5951,6 +5967,33 @@ def enable_compensatory_leave(request):
     return HttpResponse("")
 
 
+def _selected_company_id(request):
+    """The company picked in the navbar, or None for "all companies"."""
+    selected_company = request.session.get("selected_company")
+    return int(selected_company) if selected_company not in (None, "all") else None
+
+
+@login_required
+@permission_required("leave.add_leavegeneralsetting")
+@require_http_methods(["POST"])
+def enable_leave_allocation(request):
+    """
+    Turn leave allocation requests on or off for the selected company, or with
+    "all companies" selected, for every company without a choice of its own.
+    """
+    company_id = _selected_company_id(request)
+    setting = LeaveAllocationSetting._base_manager.filter(
+        company_id=company_id
+    ).first() or LeaveAllocationSetting(company_id_id=company_id)
+    setting.enabled = request.POST.get("leave_allocation") == "on"
+    setting.save()
+    if setting.enabled:
+        messages.success(request, _("Leave allocation is enabled successfully!"))
+    else:
+        messages.success(request, _("Leave allocation is disabled successfully!"))
+    return HttpResponse("")
+
+
 @login_required
 @permission_required("leave.view_leavegeneralsetting")
 def leave_rules_settings_view(request):
@@ -5991,6 +6034,10 @@ def leave_rules_settings_view(request):
         "enabled_compensatory": enabled_compensatory,
         "leave_type": leave_type,
         "enabled_restriction": enabled_restriction,
+        "enabled_allocation": leave_allocation_enabled_for(
+            _selected_company_id(request)
+        ),
+        "allocation_for_all": _selected_company_id(request) is None,
     }
     return render(request, "leave/settings/leave_rules.html", context)
 

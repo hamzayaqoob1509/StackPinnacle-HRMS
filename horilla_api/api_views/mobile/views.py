@@ -222,7 +222,10 @@ def _pending_approvals(request):
     by_kind = {}
 
     if apps.is_installed("leave"):
-        from leave.methods import filter_conditional_leave_request
+        from leave.methods import (
+            filter_conditional_leave_request,
+            leave_allocation_enabled,
+        )
 
         LeaveRequest = apps.get_model("leave", "LeaveRequest")
         LeaveAllocationRequest = apps.get_model("leave", "LeaveAllocationRequest")
@@ -244,6 +247,8 @@ def _pending_approvals(request):
             .filter(status="requested")
             .exclude(employee_id=employee)
             .count()
+            if leave_allocation_enabled(request)
+            else 0
         )
 
     by_kind["attendance"] = (

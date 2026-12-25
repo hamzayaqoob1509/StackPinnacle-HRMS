@@ -1,6 +1,7 @@
 from django import template
 
 from employee.models import Employee
+from leave.methods import leave_allocation_enabled as allocation_enabled
 from leave.models import LeaveGeneralSetting, LeaveRequest, LeaveType
 
 register = template.Library()
@@ -21,3 +22,9 @@ def carryforward_in_use():
     show the Carryforward and Total Leave Days figures.
     """
     return LeaveType.carryforward_in_use()
+
+
+@register.filter
+def leave_allocation_enabled(request):
+    """{% if request|leave_allocation_enabled %}: whether leave allocation is in use."""
+    return allocation_enabled(request)

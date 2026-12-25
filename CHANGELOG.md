@@ -32,6 +32,11 @@ date and open a fresh Unreleased above it.
 ### Security      — vulnerabilities fixed; link the advisory and credit the reporter
 -->
 
+### Added
+
+- **A switch to turn leave allocation requests off per company**, under Settings → Leave
+  Rules. Existing requests and balances are kept.
+
 ## [2.5.0] — 2026-12-08
 
 Attendance, leave and installation release. It adds Surveys, admin-defined Additional Info

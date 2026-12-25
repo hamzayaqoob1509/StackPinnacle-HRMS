@@ -9,7 +9,7 @@ from django.utils.decorators import method_decorator
 from django.utils.translation import gettext_lazy as _
 from django.utils.translation import gettext_noop
 from django_filters.rest_framework import DjangoFilterBackend
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -21,9 +21,12 @@ from horilla_api.api_serializers.leave.serializers import *
 from leave import forecast
 from leave.filters import *
 from leave.methods import (
+    LEAVE_ALLOCATION_DISABLED,
     decide_leave_cancellation,
     effective_requested_days,
     filter_conditional_leave_request,
+    leave_allocation_enabled,
+    leave_allocation_enabled_for_employee,
     request_leave_cancellation,
 )
 from leave.models import AvailableLeave, LeaveAllocationRequest, LeaveRequest, LeaveType
@@ -36,6 +39,15 @@ from ...api_decorators.base.decorators import (
     manager_permission_required,
 )
 from ...api_methods.base.methods import groupby_queryset
+
+
+class LeaveAllocationEnabled(BasePermission):
+    """Refuses the leave allocation endpoints while the company has them off."""
+
+    message = LEAVE_ALLOCATION_DISABLED
+
+    def has_permission(self, request, view):
+        return leave_allocation_enabled(request)
 
 
 class EmployeeAvailableLeaveGetAPIView(APIView):
@@ -394,7 +406,7 @@ class LeaveTypeGetUpdateDeleteAPIView(APIView):
 
 
 class LeaveAllocationRequestGetCreateAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, LeaveAllocationEnabled]
     filter_backends = [DjangoFilterBackend]
     filterset_class = LeaveAllocationRequestFilter
     queryset = LeaveAllocationRequest.objects.none()  # For drf-yasg schema generation
@@ -460,7 +472,7 @@ class LeaveAllocationRequestGetCreateAPIView(APIView):
 
 
 class LeaveAllocationRequestGetUpdateDeleteAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, LeaveAllocationEnabled]
 
     def get_leave_allocation_request(self, pk):
         try:
@@ -1120,7 +1132,7 @@ class LeaveCancellationRejectAPIView(LeaveCancellationDecisionAPIView):
 
 
 class LeaveAllocationApproveAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, LeaveAllocationEnabled]
 
     def get_leave_allocation_request(self, pk):
         try:
@@ -1145,6 +1157,10 @@ class LeaveAllocationApproveAPIView(APIView):
     )
     def put(self, request, pk):
         leave_allocation_request = self.get_leave_allocation_request(pk)
+        if not leave_allocation_enabled_for_employee(
+            leave_allocation_request.employee_id
+        ):
+            raise serializers.ValidationError(LEAVE_ALLOCATION_DISABLED)
         if leave_allocation_request.status == "requested":
             self.approve_calculations(leave_allocation_request)
             leave_allocation_request.status = "approved"
@@ -1154,7 +1170,7 @@ class LeaveAllocationApproveAPIView(APIView):
 
 
 class LeaveAllocationRequestRejectAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, LeaveAllocationEnabled]
 
     def get_leave_allocation_request(self, pk):
         try:
@@ -1315,7 +1331,7 @@ class LeaveRequestBulkApproveDeleteAPIview(APIView):
 
 
 class EmployeeLeaveAllocationGetCreateAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, LeaveAllocationEnabled]
     filter_backends = [DjangoFilterBackend]
     filterset_class = LeaveAllocationRequestFilter
     queryset = LeaveAllocationRequest.objects.none()  # For drf-yasg schema generation
@@ -1363,7 +1379,7 @@ class EmployeeLeaveAllocationGetCreateAPIView(APIView):
 
 
 class EmployeeLeaveAllocationUpdateDeleteAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, LeaveAllocationEnabled]
 
     def get_allocation_request(self, request, pk):
         user = request.user
@@ -1453,7 +1469,7 @@ class LeaveTypeGetPermissionCheckAPIView(APIView):
 
 
 class LeaveAllocationGetPermissionCheckAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, LeaveAllocationEnabled]
 
     @manager_permission_required("leave.view_leaveallocationrequest")
     def get(self, request):
