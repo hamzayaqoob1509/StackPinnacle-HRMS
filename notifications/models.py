@@ -29,3 +29,26 @@ class Notification(AbstractNotification):
         params = (self.data or {}).get("verb_params") or {}
         text = gettext(self.verb)
         return text % params if params else text
+
+    @property
+    def sender_name(self):
+        """
+        Who the notification is shown as coming from.
+
+        The actor is usually an employee, sometimes a login. A login that belongs
+        to no employee (the bot, or the superuser scheduled jobs fall back to)
+        is the system itself, not an anonymous person.
+        """
+        from django.contrib.auth import get_user_model
+        from django.utils.translation import gettext
+
+        actor = self.actor
+        if getattr(actor, "employee_first_name", None):
+            return actor.get_full_name()
+        label = (self.data or {}).get("label")
+        if label:
+            return gettext(label)
+        if isinstance(actor, get_user_model()):
+            employee = getattr(actor, "employee_get", None)
+            return employee.get_full_name() if employee else gettext("System")
+        return str(actor) if actor else gettext("Anonymous")

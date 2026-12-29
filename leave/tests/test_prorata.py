@@ -6,7 +6,11 @@ from django.test import TestCase
 
 from horilla.testkit import make_company, make_employee
 from leave.models import AvailableLeave, LeaveType, ProRataLeaveAllocation
-from leave.prorata import calculate_prorata_days, grant_prorata_leaves
+from leave.prorata import (
+    allocation_message,
+    calculate_prorata_days,
+    grant_prorata_leaves,
+)
 
 
 def yearly_type(**overrides):
@@ -107,3 +111,37 @@ class GrantProrataLeavesTests(TestCase):
             ).available_days,
             4,
         )
+
+
+class AllocationMessageTests(TestCase):
+    def test_lists_only_types_with_days(self):
+        message = allocation_message(
+            "Ann Lee",
+            [(yearly_type(name="Annual Leave"), 9), (yearly_type(name="Sick Leave"), 0)],
+            date(2024, 3, 15),
+        )
+        self.assertEqual(
+            message,
+            "Leave allocated to Ann Lee: 9 Annual Leave. This covers the full months "
+            "left in the leave year after 15 Mar 2024.",
+        )
+
+    def test_nothing_left_in_the_year(self):
+        message = allocation_message(
+            "Ann Lee", [(yearly_type(name="Annual Leave"), 0)], date(2024, 12, 20)
+        )
+        self.assertTrue(message.startswith("No leave allocated to Ann Lee"))
+        self.assertNotIn("0 Annual", message)
+
+    def test_long_lists_fit_the_notification_column(self):
+        for count in (5, 12):
+            with self.subTest(count=count):
+                granted = [
+                    (yearly_type(name=f"Extended Medical Leave {i}"), 12)
+                    for i in range(count)
+                ]
+                message = allocation_message(
+                    "Muhammad Abdullah Khan", granted, date(2024, 3, 15)
+                )
+                self.assertLessEqual(len(message), 255)
+                self.assertIn("12 Extended Medical Leave 4", message)

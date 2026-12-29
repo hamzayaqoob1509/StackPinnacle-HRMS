@@ -23,10 +23,14 @@ from datetime import date
 from dateutil.relativedelta import relativedelta
 from django.apps import apps
 from django.urls import reverse
+from django.utils.text import Truncator
 
 from notifications.signals import notify
 
 logger = logging.getLogger(__name__)
+
+# Notification.verb is a varchar(255); PostgreSQL refuses anything longer.
+MAX_MESSAGE_LENGTH = 255
 
 
 def _reset_day(leave_type, year, month):
@@ -209,17 +213,35 @@ def grant_prorata_leaves(employee, today=None, notify_recipients=True):
     return granted
 
 
+def allocation_message(name, granted, effective_date):
+    """
+    Text of the allocation notice. ``granted`` is ``[(leave_type, days), ...]``;
+    types that came out at zero days are left out.
+    """
+    summary = ", ".join(f"{days:g} {lt.name}" for lt, days in granted if days)
+    if not summary:
+        return (
+            f"No leave allocated to {name} for the rest of this leave year "
+            f"(from {effective_date:%d %b %Y}). Their next balance comes with "
+            "the yearly reset."
+        )
+    message = f"Leave allocated to {name}: {summary}."
+    explained = (
+        f"{message} This covers the full months left in the leave year after "
+        f"{effective_date:%d %b %Y}."
+    )
+    if len(explained) <= MAX_MESSAGE_LENGTH:
+        return explained
+    return Truncator(message).chars(MAX_MESSAGE_LENGTH)
+
+
 def _notify(employee, granted, effective_date):
     from django.contrib.auth.models import Permission
     from django.db.models import Q
 
     from horilla_auth.models import HorillaUser
 
-    summary = ", ".join(f"{days:g} {lt.name}" for lt, days in granted)
-    message = (
-        f"Pro-rated leave allocated to {employee.get_full_name()} on confirmation "
-        f"({effective_date:%d %b %Y}): {summary}."
-    )
+    message = allocation_message(employee.get_full_name(), granted, effective_date)
     actor = (
         HorillaUser.objects.filter(username="Horilla Bot").first()
         or HorillaUser.objects.filter(is_superuser=True, is_active=True).first()
@@ -251,6 +273,7 @@ def _notify(employee, granted, effective_date):
             actor,
             recipient=[u for u in recipients if u is not None],
             verb=message,
+            label="System",
             icon="calendar-outline",
             redirect=reverse("user-request-view"),
         )
