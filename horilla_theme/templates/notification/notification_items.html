@@ -12,16 +12,7 @@
                 >{{ notification.get_translated_verb }}</a>
                 <br>
                 <p class="text-xs text-[#777777] mt-1">
-                    {{ notification.timesince }} ago by
-                    {% if notification.actor.employee_first_name %}
-                        {{ notification.actor.get_full_name }}
-                    {% else %}
-                        {% if notification.data.label %}
-                            {{ notification.data.label }}
-                        {% else %}
-                            {% trans "Anonymous" %}
-                        {% endif %}
-                    {% endif %}
+                    {{ notification.timesince }} ago by {{ notification.sender_name }}
                 </p>
             </li>
         {% endfor %}

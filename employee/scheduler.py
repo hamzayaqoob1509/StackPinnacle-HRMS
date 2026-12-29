@@ -110,20 +110,35 @@ def block_unblock_disciplinary():
 # ``ProbationNotification`` so a milestone is never sent twice, and extending
 # the probation (a new end date) starts a fresh cycle.
 
-# code, days offset from the end date, message template
-PROBATION_MILESTONES = [
-    ("t-10", 10, "{name}'s {kind} ends in 10 days (on {end})."),
-    ("t-3", 3, "{name}'s {kind} ends in 3 days (on {end})."),
-    (
-        "t-0",
-        0,
-        "{name}'s {kind} ends today ({end}). Please confirm, extend or close it.",
-    ),
-    ("t+3", -3, "{name}'s {kind} ended on {end}. A decision is overdue."),
-]
+# code, days offset from the end date
+PROBATION_MILESTONES = [("t-10", 10), ("t-3", 3), ("t-0", 0), ("t+3", -3)]
 
 # How long after a milestone's trigger date it may still fire (covers downtime).
 PROBATION_CATCH_UP_DAYS = 3
+
+
+def probation_message(name, kind, end_date, today):
+    """
+    Text of a probation / internship notice, worded from the days actually left
+    so that a milestone sent late (after downtime) is still correct.
+    """
+    end = end_date.strftime("%d %b %Y")
+    days_left = (end_date - today).days
+    if days_left < 0:
+        return (
+            f"{name}'s {kind} ended on {end}. If it was extended, update the end "
+            "date in their work information."
+        )
+    if days_left == 0:
+        when = f"today ({end})"
+    elif days_left == 1:
+        when = f"tomorrow ({end})"
+    else:
+        when = f"in {days_left} days, on {end}"
+    return (
+        f"{name}'s {kind} ends {when}. To extend it, change the end date in "
+        "their work information."
+    )
 
 
 def _probation_actor():
@@ -183,7 +198,8 @@ def notify_probation_milestones():
 
         kind = "internship" if employee.is_intern() else "probation period"
 
-        for code, offset, template in PROBATION_MILESTONES:
+        due_codes = []
+        for code, offset in PROBATION_MILESTONES:
             trigger_date = end_date - timedelta(days=offset)
             if code == "t+3":
                 due = today >= trigger_date
@@ -193,45 +209,47 @@ def notify_probation_milestones():
                     <= today
                     <= trigger_date + timedelta(days=PROBATION_CATCH_UP_DAYS)
                 )
-            if not due:
-                continue
+            if (
+                due
+                and not ProbationNotification.objects.filter(
+                    employee_id=employee,
+                    probation_end_date=end_date,
+                    milestone=code,
+                ).exists()
+            ):
+                due_codes.append(code)
+        if not due_codes:
+            continue
 
-            already_sent = ProbationNotification.objects.filter(
-                employee_id=employee,
-                probation_end_date=end_date,
-                milestone=code,
-            ).exists()
-            if already_sent:
-                continue
+        recipients = _probation_recipients_for(employee)
+        if not recipients:
+            continue
 
-            recipients = _probation_recipients_for(employee)
-            if not recipients:
-                continue
-
-            message = template.format(
-                name=employee.get_full_name(),
-                kind=kind,
-                end=end_date.strftime("%d %b %Y"),
+        try:
+            # Milestones due together share one notice: it states where the
+            # end date stands today, so a second would only repeat it.
+            notify.send(
+                actor,
+                recipient=recipients,
+                verb=probation_message(
+                    employee.get_full_name(), kind, end_date, today
+                ),
+                label="System",
+                icon="ribbon-outline",
+                redirect=reverse("employee-view-individual", args=[employee.id]),
             )
-            try:
-                notify.send(
-                    actor,
-                    recipient=recipients,
-                    verb=message,
-                    icon="ribbon-outline",
-                    redirect=reverse("employee-view-individual", args=[employee.id]),
-                )
+            for code in due_codes:
                 ProbationNotification.objects.create(
                     employee_id=employee,
                     probation_end_date=end_date,
                     milestone=code,
                 )
-            except Exception as error:
-                logger.error(
-                    "Probation notification failed for employee %s: %s",
-                    employee.id,
-                    error,
-                )
+        except Exception as error:
+            logger.error(
+                "Probation notification failed for employee %s: %s",
+                employee.id,
+                error,
+            )
 
 
 register_job(update_experience, "interval", hours=4)
