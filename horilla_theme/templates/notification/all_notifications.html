@@ -22,10 +22,9 @@
                     {{ notification.get_translated_verb }}
                 </p>
             </h5>
-            <p class="text-xs text-[#777777] mt-1 flex">
+            <p class="text-xs text-[#777777] mt-1">
                 {{ notification.timesince }} {% trans "ago by " %}
-                <b>
-                    {{ notification.sender_name }}</b>
+                <b>{{ notification.sender_name }}</b>
             </p>
         </div>
     {% endfor %}
